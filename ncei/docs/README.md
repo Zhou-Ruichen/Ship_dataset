@@ -1,9 +1,9 @@
 # NCEI Trackline Data — Singlebeam Pipeline
 
 NCEI Marine Trackline Geophysical Data ingestion + cell-level quality
-products. Started as a flat-XYZ archive note; rebuilt as a 13-script
-per-track pipeline by task `.trellis/tasks/archive/2026-05/05-11-singlebeam-integration`
-(PR-A through PR-G, May 2026).
+products. Started as a flat-XYZ archive note; rebuilt by task
+`.trellis/tasks/archive/2026-05/05-11-singlebeam-integration`
+(PR-A through PR-G, May 2026), now packaged as `python -m ncei.trackline`.
 
 ## Pipeline at a glance
 
@@ -17,16 +17,17 @@ per-track pipeline by task `.trellis/tasks/archive/2026-05/05-11-singlebeam-inte
 | 06 | `06` / `supplementary-qc` (Step 03B) | supplementary manifest + intersect divergence audit |
 | 07 | `07` / `file-cells` (Step 04A) | `derived/{branch}/file_cells_1min/*.parquet` (per-track 1-arcmin cells) |
 | 08 | `08` / `merge-cells` (Step 04B) | `derived/{branch}/cells_1min/` (hive-partitioned merged cells) |
-| 09 | `09` / `source-overlap` (Step 05A) | within-branch residuals |
-| 10 | `10` / `branch-overlap` (Step 05B) | cross-branch overlap residuals |
-| 11 | `11` / `policy-audit` (Step 06A) | stratified evidence + 16 candidate rules |
-| 12 | `12` / `apply-policy` (Step 06B) | `derived/quality_flags_1min/cell_quality_flags_1min.parquet` (23.6M cells, 31 cols) |
+| 09–10, 12 | `quality-policy` (Steps 05A/05B/06B) | within/cross-branch residuals + `derived/quality_flags_1min/cell_quality_flags_1min.parquet` (23.6M cells, 31 cols) |
 | 13 | `13` / `validation-cells` (Step 07B) | `derived/validation_cells_1min/` (5 final products) |
 
-Stages 23–26, 28, 30–31, 39–40 (regional/global singlebeam chains, global grid, MGD77T static
-bypass) run through the same dispatcher; `python -m ncei.trackline --help`
-lists every command. The round-2 swath chain is
-`python -m ncei.swath <command>` (stages 33–37, 43).
+Step 06A policy exploration is archived; production applies the frozen rules
+through `quality-policy`.
+
+The regional/global singlebeam chain, global grid, static MGD77T, FAA and
+source-correction commands run through the same dispatcher. The 19 current
+commands and their inputs are listed in `ncei/trackline/README.md`;
+`python -m ncei.trackline --help` lists the dispatcher entries. The streaming
+round-2 swath chain is `python -m ncei.swath {census,run,points,coverage}`.
 
 Run the trackline chain from repo root via `python -m ncei.trackline <command>` (stage numbers work as aliases). Commands accepting `--run-label full` retain the `--confirm-full` gate. The frozen analyses (Step 08 pack 14–22, 27, 29) and completed seamount-candidate delivery were removed from the working tree after archival; their reports and products remain available, and the source is recoverable at commit `1900142`.
 
@@ -72,7 +73,9 @@ regional_mrar → always regional_experiment (NEVER primary, NEVER expanded prim
 | `review_or_sensitivity_only` | 0.10–0.30 | ~11.3M |
 
 16 enforced rules + 1 invariant (manual_review_not_exclusion) live in
-`.trellis/tasks/archive/2026-05/05-11-singlebeam-integration/research/quality_policy_enforced_rules.tsv`.
+`ncei/trackline/config/quality_policy_enforced_rules.tsv`. The calibration
+tables remain explicit inputs under
+`ncei/derived/quality_policy_calibration_1min/`.
 
 ## Key conventions (pinned in spec §13–§19)
 
@@ -152,6 +155,9 @@ description" documents are the authority for a released or frozen product;
 | Document | Describes |
 |---|---|
 | `README.md` | this index |
+| `../trackline/README.md` | current 19-command trackline/MGD77T package guide |
+| `../swath/README.md` | current streaming swath L2, on-demand points and rebuild guide |
+| `../download/README.md` | current download/resume/verify guide |
 | `trackline_source_manifest_schema.md` | L3 per-column semantics |
 | `trackline_source_manifest_report.md` | L3 generation report |
 | `step03_point_quality_check_report.md` | points_checked manifest (authoritative generation record) |

@@ -43,3 +43,108 @@ consumers:
     round: latest
     consuming_agent_or_workspace: wks_9bb5b84f15a2f91e
     registered_at: "2026-09-13"
+
+  # 11-swot-ssl-encoder：以下路径来自其 scripts/、src/ 与 configs/ 中的实际读取。
+  # 工作区 cwd 已由 Paseo 确认为该仓库。strict 产品路径为
+  # ncei/derived/validation_cells_1min/strict_primary_multibeam_cells.parquet。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: strict_primary_multibeam_cells
+    round: latest
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+  # ncei/derived/validation_cells_1min/expanded_primary_ship_cells.parquet；
+  # 证据：configs/eval/bathy02c_fresh_capacity_v1.yaml、bathy02c_source_shift_ggm_v1.yaml。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: expanded_primary_ship_cells
+    round: latest
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+  # ncei/derived/singlebeam/file_cells_1min_final_r2/；
+  # 证据：scripts/build_nonideal_data_roles.py、src/swot_ssl_encoder/data/cross_region_bathymetry.py。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: file_cells_1min_final_r2
+    round: _r2
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+  # ncei/derived/global_sb_crossover_audit/crossovers.parquet；
+  # 证据：configs/eval/{cd_terrain_forward_residual_*,ship_gravity_crossover_error_v1}.yaml。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: global_sb_crossover_audit
+    round: latest
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+  # processing_revision_20261025/{legacy_faa,legacy_faa_additional}/netcdf/；
+  # 证据：configs/eval/ship_line_spectral_comparison_{v1,128km_v1}.yaml、
+  # normal_oceanic_power_age_v1.yaml、ship_product_validation_v1.yaml。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: legacy_faa_revision_20261025
+    round: processing_revision_20261025
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+  # jamstec/multibeam/derived/validation_cells_1min/primary_ship_validation_cells_1min.parquet；
+  # 证据：scripts/build_nonideal_data_roles.py。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: jamstec_primary_validation_cells
+    round: latest
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+  # 审核用来源输入：jamstec/multibeam/derived/file_cells_1min/、
+  # manifests/{file_manifest_points_raw,file_cells_manifest_1min,file_quality_flags_1min}.parquet；
+  # 证据：cross_region_bathymetry.py、configs/eval/bathy02e_primary_multibeam_audit_v1.yaml。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: jamstec_file_cells_and_source_manifests
+    round: latest
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+  # ncei/manifests/trackline_source_manifest.parquet；
+  # 证据：configs/data/ship_gravity_{feasibility,transfer}_v1.yaml 及多个 eval 配置。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: trackline_source_manifest
+    round: latest
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+  # ncei/derived/mb_round2/；审核配置另读
+  # ncei/derived/multibeam/file_cells_1min/ 与 ncei/manifests/file_cells_1min_manifest.parquet。
+  # 证据：cross_region_bathymetry.py、bathy02e_primary_multibeam_audit_v1.yaml。
+  - repo_name: 11-swot-ssl-encoder
+    repo_path: /mnt/data2/06-Projects/11-swot-ssl-encoder
+    product: mb_round2
+    round: latest
+    consuming_agent_or_workspace: wks_5552c9a57c37371b
+    registered_at: "2026-11-12"
+
+  # 13-Parker-Oldenburg_scs：configs/default.yaml 的 inputs.validation_path 指向
+  # ncei/derived/validation_cells_1min/strict_primary_multibeam_cells.parquet。
+  # 当前未查到该仓库的 Paseo agent/workspace，通知目标待补。
+  - repo_name: 13-Parker-Oldenburg_scs
+    repo_path: /mnt/data2/06-Projects/13-Parker-Oldenburg_scs
+    product: strict_primary_multibeam_cells
+    round: latest
+    consuming_agent_or_workspace: fill-me-in
+    registered_at: "2026-11-12"
+
+  # 14-seamounts：scripts/{diagnose_object_association,pilot_blocks,pilot_label}.py
+  # 均读取 strict_primary_multibeam_cells.parquet；工作区 cwd 已由 Paseo 确认。
+  - repo_name: 14-seamounts
+    repo_path: /mnt/data2/06-Projects/14-seamounts
+    product: strict_primary_multibeam_cells
+    round: latest
+    consuming_agent_or_workspace: wks_581fda0cecd5a054
+    registered_at: "2026-11-12"
+  # scripts/inventory_jamstec_sources.py 读取
+  # jamstec/multibeam/manifests/file_manifest.tsv，并由其解析
+  # jamstec/multibeam/raw/dat_by_subzip/ 中的原始 DAT；后者是源输入，不是交付格。
+  - repo_name: 14-seamounts
+    repo_path: /mnt/data2/06-Projects/14-seamounts
+    product: jamstec_source_inventory
+    round: latest
+    consuming_agent_or_workspace: wks_581fda0cecd5a054
+    registered_at: "2026-11-12"

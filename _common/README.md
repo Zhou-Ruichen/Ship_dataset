@@ -12,7 +12,7 @@ repository root and use ordinary imports.
 |---|---|
 | `file_io.py` | Atomic writers shared by the production pipelines (`atomic_write_parquet`, `atomic_write_text`, `atomic_write_tsv`, `write_errors_tsv`): build at a `.tmp` sibling, then rename. |
 | `script_utils.py` | `setup_logging` (dual sink: DEBUG file + console) and `markdown_table` / `ensure_columns` report helpers for stage scripts. |
-| `mbsystem.py` | mblist U3/U0 listing parser and SQLite join for round-2 swath L1 extraction (`ncei/swath/extract.py`). Entry point `raw_from_object(...)`. |
+| `mbsystem.py` | Exact source-ping navigation parsing for streaming swath decoding (`ncei/swath/decode.py`, `points.py`): integer UTC microseconds, native ping identity and navigation validity. |
 | `r2_classifier.py` | Pure R2 sb/mb classifier (threshold + spatial spread) routing NCEI tracklines; `classify(lon, lat) -> R2Result`. |
 | `io_helpers.py` | Streaming lon/lat readers for NCEI `.nc` and `.xyz` trackline files, used by the R2 classifier's real-data tests. |
 | `singlebeam_bias.py` | Shared estimators for constant singlebeam track bias. |
@@ -27,12 +27,13 @@ root:
 - `test_file_io.py`, `test_script_utils.py` — shared-helper unit tests.
 - `test_ncei_download.py` — downloader package tests (inventory/diff/
   fetch/merge/verify, log schema compatibility with 41).
-- `test_mb_round2_quality.py` — round-2 extract/source/quality-revision
-  tests (imports `ncei.swath` and `ncei.trackline` modules; uses a real
-  staging shard when present).
+- `test_mb_round2_quality.py` — streaming swath source identity, selection
+  and cruise-aggregation tests.
+- `test_jamstec_pipeline.py` — JAMSTEC command help, source-shard naming and
+  reviewed exception-rule tests.
 
 ```bash
-python -m unittest _common.tests.test_r2_classifier -v
+python -m unittest discover _common/tests
 pytest _common/tests/
 ```
 
@@ -43,14 +44,13 @@ from _common.r2_classifier import classify, R2Result
 from ncei.trackline.file_cells import aggregate_track_file
 ```
 
-Run NCEI package commands from the repository root through
-`python -m ncei.trackline`, `python -m ncei.swath`, or
-`python -m ncei.download`. Unpackaged legacy scripts still need the
-repo-root bootstrap described in `AGENTS.md`.
+Run package commands from the repository root through
+`python -m ncei.trackline`, `python -m ncei.swath`, `python -m ncei.download`,
+or `python -m jamstec.multibeam`. Only the legacy download scripts still in
+`ncei/code/` remain outside these packages; see `AGENTS.md`.
 
 ## References
 
 - `.trellis/spec/backend/pipeline-design-decisions.md` (R2 classifier
   decision, shared-helper consolidation).
-- `docs/code_archive.md` (what moved out of the tree in the 2026-10
-  reorganization).
+- `docs/code_archive.md` (removed code and old-to-new path mappings).
