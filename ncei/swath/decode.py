@@ -16,11 +16,13 @@ from _common.mbsystem import read_ping_navigation, timestamp_us
 
 from .sources import ROOT, Source
 
-MBSYSTEM_VERSION = "5.8.3beta16"
-ENVIRONMENT_RELATIVE = Path("ncei/derived/scs_v2_sealed_confirmation/environments/mbsystem-5.8.3beta16-1d9a52ce")
+MBSYSTEM_VERSION = "5.8.3beta16-1d9a52ce+48093946"
+ENVIRONMENT_RELATIVE = Path("ncei/derived/mbsystem_environments") / MBSYSTEM_VERSION
+LEGACY_ENVIRONMENT_RELATIVE = Path("ncei/derived/scs_v2_sealed_confirmation/environments/mbsystem-5.8.3beta16-1d9a52ce")
+ENVIRONMENT_EVIDENCE = Path(".trellis/tasks/11-12-swath-streaming-rebuild/mbsystem_fix.md")
 ENVIRONMENT = ROOT / ENVIRONMENT_RELATIVE
 BEAM_COLUMNS = ["epoch", "native_ping_counter", "beam_index", "lon", "lat", "depth_raw", "heading"]
-MBIO_FLAG_FORMATS = {43, 59, 94, 183, 261}
+MBIO_FLAG_FORMATS = {43, 56, 59, 94, 183, 261}
 
 
 class GzipCorruptionError(RuntimeError):

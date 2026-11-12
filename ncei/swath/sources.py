@@ -19,10 +19,9 @@ RAW_ROOTS = (
 LEDGER = ROOT / "ncei/manifests/round2_download_log.parquet"
 HISTORICAL = ROOT / "ncei/derived/mb_round2"
 OUTPUT = ROOT / "ncei/derived/swath_rebuild_20261112"
-SUPPORTED_FORMATS = {11, 15, 21, 32, 41, 43, 57, 58, 59, 84, 94, 121, 183, 261}
+SUPPORTED_FORMATS = {11, 15, 21, 32, 41, 43, 56, 57, 58, 59, 84, 94, 121, 183, 261}
 UNSUPPORTED_REASONS = {
     51: "MBIO beam flags do not use the source Simrad quality byte",
-    56: "MB-System 5.8.3beta16 mblist aborts with double free or corruption",
     162: "ASCII XYZ does not contain ping times",
     163: "ASCII YXZ does not contain ping times",
     201: "MBIO beam flags are not equivalent to the source HYSWEEP quality values",

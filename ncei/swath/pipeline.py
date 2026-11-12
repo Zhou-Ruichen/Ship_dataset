@@ -21,7 +21,8 @@ from ncei.trackline.file_cells import AGGREGATION_VERSION
 
 from . import exclusions
 from .aggregation import aggregate_cruise
-from .decode import ENVIRONMENT_RELATIVE, MBSYSTEM_VERSION, GzipCorruptionError, decode
+from .decode import (ENVIRONMENT_EVIDENCE, ENVIRONMENT_RELATIVE, LEGACY_ENVIRONMENT_RELATIVE,
+                     MBSYSTEM_VERSION, GzipCorruptionError, decode)
 from .selection import BOUNDS, COUNTS, DEPTH_COUNTS, SELECTION_RULE, STAGE_COUNTS, depth_sign, grid_candidates
 from .source_summary import source_summary
 from .format_times import format_time_summary
@@ -123,6 +124,8 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         **format_summary,
         **source_summary(cruise, formats, directories, counts, bounds, sign_name, data_root),
         **counts, "cruise": cruise, "sign_flip": sign, "mb_formats": formats,
+        "mbsystem_version": MBSYSTEM_VERSION,
+        "mbsystem_environment": str(data_root / ENVIRONMENT_RELATIVE),
         "n_files": len(rows), "n_unsupported_files": unsupported, "n_failed_files": failed,
         "n_source_gzip_corrupt": sum(row["status"] == "source_gzip_corrupt" for row in rows),
         "n_download_mismatch": sum(row["status"] == "download_mismatch" for row in rows),
@@ -167,6 +170,14 @@ def publish_manifests(output: Path, cruises: list[str] | None = None) -> None:
         if path.exists():
             previous = pd.read_parquet(path)
             frame = pd.concat([previous[~previous.cruise.isin(replaced)], frame], ignore_index=True)
+        parameters = output / "run_parameters.json"
+        if name == "cruises" and parameters.is_file():
+            changes = json.loads(parameters.read_text()).get("mbsystem_changes", [])
+            if changes:
+                original = changes[0]
+                for column in ("mbsystem_version", "mbsystem_environment"):
+                    value = original[column.replace("mbsystem_", "previous_")]
+                    frame[column] = frame[column].fillna(value) if column in frame else value
         order = ["cruise", "file_ordinal"] if name == "files" and "file_ordinal" in frame else ["cruise"]
         if frame.empty and "cruise" not in frame:
             frame["cruise"] = pd.Series(dtype=str)
@@ -207,17 +218,33 @@ def prepare_run(output: Path, roots: list[Path], resume: bool,
         "selection_rule": SELECTION_RULE if exclusion_path else SELECTION_RULE.split(" & ~")[0],
         "exclusion_sha256": hashlib.sha256(exclusion_path.read_bytes()).hexdigest() if exclusion_path else None,
         "aggregation_version": AGGREGATION_VERSION,
+    }
+    environment = {
         "mbsystem_version": MBSYSTEM_VERSION,
+        "mbsystem_environment": str(data_root / ENVIRONMENT_RELATIVE),
+        "mbsystem_validation": {"outputs_compared": 18, "outputs_identical": 18,
+                               "evidence_path": str(data_root / ENVIRONMENT_EVIDENCE)},
     }
     if parameters_path.exists():
         saved = json.loads(parameters_path.read_text())
         if any(saved.get(key) != value for key, value in processing.items()):
             raise ValueError("resume processing parameters differ from run_parameters.json")
+        if saved.get("mbsystem_version") != MBSYSTEM_VERSION:
+            if saved.get("mbsystem_version") != "5.8.3beta16":
+                raise ValueError("resume MB-System version is outside the verified environment transition")
+            saved.setdefault("mbsystem_changes", []).append({
+                "changed_at_utc": datetime.now(timezone.utc).isoformat(),
+                "previous_version": saved["mbsystem_version"],
+                "previous_environment": saved.get("mbsystem_environment", str(data_root / LEGACY_ENVIRONMENT_RELATIVE)),
+                **environment,
+            })
+        if any(saved.get(key) != value for key, value in environment.items()):
+            write_json(parameters_path, {**saved, **environment})
     else:
         sensitivity = output / exclusions.SENSITIVITY_TABLE
         exclusions.write_sensitivity(sensitivity, data_root / "ncei/derived/mb_round2")
         write_json(parameters_path, {
-            **processing, "ledger": str(ledger),
+            **processing, **environment, "mbsystem_changes": [], "ledger": str(ledger),
             "exclusion_path": str(exclusion_path) if exclusion_path else None,
             "sensitivity_path": str(sensitivity),
             "sensitivity_sha256": hashlib.sha256(sensitivity.read_bytes()).hexdigest(),

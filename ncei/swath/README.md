@@ -37,22 +37,23 @@ uses MB41. This matches [MB-System's .rec format](https://github.com/dwcaress/MB
 an explicit `.mb43` suffix alone forces 43 in `mbformat`. Historical filekeys
 and ordinals remain unchanged.
 
-MB43, MB59, MB94, MB183 and MB261 include the numeric MBIO flag `F` in the U3
+MB43, MB56, MB59, MB94, MB183 and MB261 include the numeric MBIO flag `F` in the U3
 listing. U0 membership still defines `good`. Among the remaining U3 rows,
 `F == 1` is `null`; a set low bit and a reason bit in `0xFC` are `flagged`;
 otherwise the state is `unknown`. This follows the pinned version's
 [MBIO flag tests](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mb_status.h#L428-L459).
-The source-to-flag rules below use MB-System 5.8.3beta16.
+The source-to-flag rules below use MB-System 5.8.3beta16-1d9a52ce+48093946.
 
 | Format | Source fields read by MB-System |
 | --- | --- |
 | MB43 | The [binary reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_sb2100bi.c#L1152-L1169) reads a quality character. [SeaBeam extraction](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_sb2100.c#L208-L221) maps space or newline to 0, `0` to 1, and `Q`/`E`/`F` to sonar/manual/filter flags. |
+| MB56 | The [EM300RAW reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_em300raw.c#L2239-L2246) sets null for zero raw depth and good otherwise. It stores the sonar quality byte separately. [Simrad extraction](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_simrad2.c#L2518-L2529) leaves unoccupied beam slots null. |
 | MB59 | The [processing-format reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_em710mba.c#L3645-L3662) reads the stored signed MBIO flag byte. A non-null flag stays flagged even when depth is NaN. |
 | MB94 | The [XSE reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_xse.c#L605-L619) maps quality 1 to good, the other values below 8 to sonar flags, 10 to manual, 20 to filter, and 8 and the remaining values to null. |
 | MB183 | The [HSDS2 processing-format reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_hsds2lam.c#L286-L295) reads the stored `pr_beamflag` bytes; [extraction](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_atlas.c#L406-L417) exposes them as MBIO flags. |
 | MB261 | The [KMALL reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_kemkmall.c#L2289-L2297) uses the stored byte if `beamflag_enabled == 1`. [Otherwise](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_kemkmall.c#L2370-L2385), detection type ≥2 is null, type 1 or quality factor [above 50](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_kmbes.h#L181) is sonar flagged, and other detections are good. |
 
-MB56, MB162, MB163, MB201 and MB51 remain unsupported; their reasons are
+MB162, MB163, MB201 and MB51 remain unsupported; their reasons are
 recorded in `census.parquet`. `.xyz.gz` and numbered `.d<digits>.gz` files
 remain unidentified.
 
@@ -70,7 +71,8 @@ python -m ncei.swath run --data-root /mnt/data2/00-Data/ship \
   --workers 32
 ```
 
-`--data-root` supplies the existing MB-System environment, historical
+`--data-root` supplies the MB-System environment at
+`ncei/derived/mbsystem_environments/5.8.3beta16-1d9a52ce+48093946/`, historical
 extraction keys, and review records. `--ledger`, `--exclude-pings`, repeatable
 `--raw-root`, and `--output-root` can each point outside the code checkout.
 `coverage` accepts `--strict-path` and `--regions-yaml` for its two references.
@@ -134,9 +136,9 @@ The original gzip error remains in `error_detail`. Cruise summaries record
 | --- | --- |
 | `cells_1min/<cruise>.parquet` | Official 23-column cruise-cell contract |
 | `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, ping-time bounds in UTC integer microseconds |
-| `cruises.parquet` | Cruise status, counts, format intervals and overlaps, elapsed seconds, the former stage-36 source fields |
+| `cruises.parquet` | Cruise status, counts, format intervals and overlaps, MB-System version and environment path, elapsed seconds, the former stage-36 source fields |
 | `download_mismatches.parquet` | Files needing redownload, with source URLs, expected and observed sizes and SHA-256 |
-| `run_parameters.json` | Raw roots, selection policy and rule, exclusion-table path and SHA-256, MB-System version and code commit |
+| `run_parameters.json` | Raw roots, selection policy and rule, exclusion-table path and SHA-256, MB-System environment and change history, code commit |
 | `run_invocations.jsonl` | Append-only invocation times, cruise and forced-rerun lists, ledger paths, workers, resume settings and code commit |
 | `excluded_pings.parquet` | The default 19 confirmed-invalid source ping identities |
 | `hnro14rr_sensitivity_beams.parquet` | 11,816 diagnosed beam identities, excluded from the default selection rules |
@@ -162,6 +164,15 @@ cruise in that run's output directory.
 
 `run_parameters.json` also records the HNRO14RR sensitivity-table path and
 SHA-256. The invocation record retains each requested cruise list separately.
+
+The verified switch from the original MB-System environment to
+`5.8.3beta16-1d9a52ce+48093946` is permitted on resume. MB56 and MB57
+samples decode with the patch. The six comparison formats have 18 of 18
+byte-identical listings, as recorded in the
+[MB-System verification report](../../.trellis/tasks/11-12-swath-streaming-rebuild/mbsystem_fix.md).
+`run_parameters.json` records this evidence and the previous environment.
+When manifests are published, cruise rows written before the switch retain
+the original environment; newly processed rows record the patched one.
 
 Use `run --rerun-cruises ID [ID ...]` or `run --rerun-cruises PATH` to rebuild
 only the given cruises in an existing output root. A list file contains

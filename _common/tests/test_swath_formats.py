@@ -40,6 +40,9 @@ class SwathFormatDecodeTest(unittest.TestCase):
     def test_mb43(self):
         self.check_sample(43, {"good": 287, "null": 137, "flagged": 29}, 3, 869524017564000, [349.23, 390.66])
 
+    def test_mb56(self):
+        self.check_sample(56, {"good": 12, "null": 370}, 2, 1146131792163000, [587.09, 736.61])
+
     def test_mb59(self):
         self.check_sample(59, {"good": 817, "flagged": 47}, 2, 1379430074602000, [2072.3269, 2334.9263])
 
@@ -82,7 +85,7 @@ class SwathFormatDecodeTest(unittest.TestCase):
             self.assertIn("SB2100RW", row["format_correction"])
 
     def test_census_explains_excluded_formats(self):
-        for fmt in (56, 162, 163, 201, 51):
+        for fmt in (162, 163, 201, 51):
             record = sources.Source("TEST", Path("input"), Path("."), Path("input"), 0, "key", fmt, "", 1)
             row, = census.census_rows("TEST", [record])
             self.assertFalse(row["supported"])
@@ -210,6 +213,46 @@ class SwathFormatDecodeTest(unittest.TestCase):
             self.assertEqual(calls[1]["rerun_cruises"], ["TARGET", "SECOND"])
             self.assertTrue(calls[1]["resume"])
             self.assertEqual(calls[2]["rerun_cruises"], ["SECOND"])
+
+    def test_verified_mbsystem_transition_preserves_cruise_provenance(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            output = root / "output"
+            roots = [root / "raw"]
+            with patch.object(exclusions, "write_sensitivity", side_effect=lambda path, _: path.write_bytes(b"fixture")):
+                output.mkdir()
+                pipeline.prepare_run(output, roots, False, None, False, data_root=root)
+            parameters = output / "run_parameters.json"
+            old = json.loads(parameters.read_text())
+            for key in ("mbsystem_environment", "mbsystem_validation", "mbsystem_changes"):
+                old.pop(key)
+            old["mbsystem_version"] = "5.8.3beta16"
+            parameters.write_text(json.dumps(old))
+            pd.DataFrame([{"cruise": "KEEP", "status": "completed"}]).to_parquet(output / "cruises.parquet", index=False)
+            (output / "_checkpoints").mkdir()
+            (output / "_checkpoints/OLD.json").write_text(
+                json.dumps({"cruise": {"cruise": "OLD", "status": "completed"}, "files": []}))
+
+            with self.assertRaisesRegex(ValueError, "processing parameters differ"):
+                pipeline.prepare_run(output, [root / "changed"], True, None, False, data_root=root)
+            self.assertEqual(json.loads(parameters.read_text()), old)
+            for _ in range(2):
+                pipeline.prepare_run(output, roots, True, None, False, data_root=root)
+            saved = json.loads(parameters.read_text())
+            change, = saved["mbsystem_changes"]
+            self.assertEqual(change["previous_version"], "5.8.3beta16")
+            self.assertEqual(change["mbsystem_validation"], {
+                "outputs_compared": 18, "outputs_identical": 18, "evidence_path": str(root / decode.ENVIRONMENT_EVIDENCE),
+            })
+            self.assertEqual(saved["mbsystem_version"], decode.MBSYSTEM_VERSION)
+            with patch.object(pipeline, "FREE_BYTES_MIN", 0):
+                self.assertEqual(pipeline.run(output, ["NEW"], {"NEW": []}, {}, 1, True, data_root=root), 0)
+            rows = pd.read_parquet(output / "cruises.parquet").set_index("cruise")
+            for cruise in ("KEEP", "OLD"):
+                self.assertEqual(rows.loc[cruise, "mbsystem_version"], "5.8.3beta16")
+                self.assertEqual(rows.loc[cruise, "mbsystem_environment"], str(root / decode.LEGACY_ENVIRONMENT_RELATIVE))
+            self.assertEqual(rows.loc["NEW", "mbsystem_version"], decode.MBSYSTEM_VERSION)
+            self.assertEqual(rows.loc["NEW", "mbsystem_environment"], str(root / decode.ENVIRONMENT_RELATIVE))
 
 
 if __name__ == "__main__":
