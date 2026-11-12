@@ -20,6 +20,11 @@ MBSYSTEM_VERSION = "5.8.3beta16"
 ENVIRONMENT_RELATIVE = Path("ncei/derived/scs_v2_sealed_confirmation/environments/mbsystem-5.8.3beta16-1d9a52ce")
 ENVIRONMENT = ROOT / ENVIRONMENT_RELATIVE
 BEAM_COLUMNS = ["epoch", "native_ping_counter", "beam_index", "lon", "lat", "depth_raw", "heading"]
+MBIO_FLAG_FORMATS = {43, 59, 94, 183, 261}
+
+
+class GzipCorruptionError(RuntimeError):
+    """A gzip stream could not be decompressed because its data are invalid."""
 
 
 def run_listing(argv: list[str], **kwargs) -> None:
@@ -40,7 +45,14 @@ def prepare_input(source: Source, work: Path, environment: Path = ENVIRONMENT) -
         shutil.copyfile(sidecar, Path(f"{path}.prj"))
     if compressed:
         with path.open("wb") as output:
-            run_listing([str(environment / "bin/gzip"), "-dc", "--", str(source.path)], stdout=output)
+            try:
+                run_listing([str(environment / "bin/gzip"), "-dc", "--", str(source.path)], stdout=output)
+            except RuntimeError as error:
+                if any(text in str(error) for text in (
+                    "invalid compressed data", "unexpected end of file", "not in gzip format",
+                )):
+                    raise GzipCorruptionError(str(error)) from error
+                raise
     else:
         path.symlink_to(source.path)
     return path
@@ -56,15 +68,18 @@ def navigation_listing(args: list[str], work: Path) -> pd.DataFrame:
     return read_ping_navigation(path).to_pandas()
 
 
-def read_beams(path: Path, *, allow_null_depth: bool) -> pd.DataFrame:
+def read_beams(path: Path, *, allow_null_depth: bool, include_flag: bool = False) -> pd.DataFrame:
     """Parse listing floats with the same rounding as Python float()."""
+    columns = [*BEAM_COLUMNS, "mbio_flag"] if include_flag else BEAM_COLUMNS
+    types = {"epoch": str, "native_ping_counter": "int64", "beam_index": "int64",
+             **dict.fromkeys(BEAM_COLUMNS[3:], "float64")}
+    if include_flag:
+        types["mbio_flag"] = "int16"
     with warnings.catch_warnings():
         warnings.simplefilter("error", pd.errors.ParserWarning)
         try:
             frame = pd.read_csv(
-                path, sep="\t", header=None, names=BEAM_COLUMNS, index_col=False,
-                dtype={"epoch": str, "native_ping_counter": "int64", "beam_index": "int64",
-                       **dict.fromkeys(BEAM_COLUMNS[3:], "float64")},
+                path, sep="\t", header=None, names=columns, index_col=False, dtype=types,
                 skipinitialspace=True, float_precision="round_trip",
                 keep_default_na=False, na_values=["NaN", "nan", "NAN"],
             )
@@ -122,7 +137,12 @@ def join_beams(all_beams: pd.DataFrame, good_beams: pd.DataFrame, navigation: pd
     # The archived SQLite join maps negative zero to positive zero.
     depth = all_beams.depth_raw.to_numpy(dtype=np.float64, copy=True)
     depth[depth == 0] = 0.0
-    quality = np.where(np.isnan(depth), "null", "flagged")
+    if "mbio_flag" in all_beams:
+        flags = all_beams.mbio_flag.to_numpy()
+        flagged = ((flags & 1) != 0) & ((flags & 0xFC) != 0)
+        quality = np.select([flags == 1, flagged], ["null", "flagged"], default="unknown")
+    else:
+        quality = np.where(np.isnan(depth), "null", "flagged")
     quality[positions] = "good"
     lon = all_beams.lon.where(u3_finite).to_numpy(dtype=np.float64)
     lat = all_beams.lat.where(u3_finite).to_numpy(dtype=np.float64)
@@ -144,8 +164,10 @@ def decode(source: Source, temp: Path, environment: Path = ENVIRONMENT) -> pd.Da
         frames = []
         for mode in (3, 0):
             path = work / f"u{mode}.tsv"
-            run_listing([*args, "-MA", f"-U{mode}", "-OMN#XYzH", f"-X{path}"], stdout=subprocess.DEVNULL)
-            frames.append(read_beams(path, allow_null_depth=mode == 3))
+            include_flag = mode == 3 and source.mb_format in MBIO_FLAG_FORMATS
+            fields = "-OMN#XYzHF" if include_flag else "-OMN#XYzH"
+            run_listing([*args, "-MA", f"-U{mode}", fields, f"-X{path}"], stdout=subprocess.DEVNULL)
+            frames.append(read_beams(path, allow_null_depth=mode == 3, include_flag=include_flag))
             path.unlink()
         beams = join_beams(*frames, navigation)
         beams.attrs["ping_time_start_us"] = int(navigation.epoch_us.min()) if len(navigation) else None

@@ -28,8 +28,11 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--files", nargs="+", default=[], help="Source names, paths, or historical filekeys.")
             command.add_argument("--bbox", nargs=4, type=float, metavar=("WEST", "SOUTH", "EAST", "NORTH"))
         else:
-            command.add_argument("--cruises", nargs="+", help="Default: all downloaded platform-tree cruises.")
+            group = command.add_mutually_exclusive_group()
+            group.add_argument("--cruises", nargs="+", help="Default: all downloaded platform-tree cruises.")
         if name == "run":
+            group.add_argument("--rerun-cruises", nargs="+", metavar="ID_OR_FILE",
+                               help="Replace only these cruises in an existing run. Accept IDs or one list file.")
             command.add_argument("--resume", action="store_true")
             command.add_argument("--workers", type=int, default=1)
         if name in {"run", "points"}:
@@ -61,6 +64,17 @@ def main(argv: list[str] | None = None) -> int:
     ledger = (args.ledger or data_root / "ncei/manifests/round2_download_log.parquet").resolve()
     downloaded = sources.downloaded_cruises(ledger)
     requested = [args.cruise] if args.command == "points" else args.cruises
+    rerun = args.command == "run" and args.rerun_cruises is not None
+    if rerun:
+        values = args.rerun_cruises
+        listing = Path(values[0])
+        content = listing.read_text(encoding="utf-8") if len(values) == 1 and listing.is_file() else " ".join(values)
+        requested = content.replace(",", " ").split()
+        if not requested:
+            ap.error("--rerun-cruises requires a nonempty cruise list")
+        if not (output / "run_parameters.json").is_file():
+            ap.error("--rerun-cruises requires an existing run in --output-root")
+        args.resume = True
     targets = sorted(downloaded) if not requested else list(dict.fromkeys(requested))
     if not targets or not set(targets) <= downloaded or any(Path(c).name != c or c in {".", ".."} for c in targets):
         ap.error("cruises must be platform-tree IDs with status=ok in the download ledger")
@@ -94,5 +108,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     invalid_pings = pipeline.prepare_run(output, roots, args.resume, exclusion_path,
                                          not args.no_exclusions and exclusion_path is None, ledger, data_root)
-    pipeline.record_invocation(output, targets, ledger, args.workers, args.resume)
-    return pipeline.run(output, targets, directories, invalid_pings, args.workers, args.resume, data_root)
+    pipeline.record_invocation(output, targets, ledger, args.workers, args.resume, rerun=rerun)
+    return pipeline.run(output, targets, directories, invalid_pings, args.workers, args.resume, data_root,
+                        rerun=rerun, ledger=ledger)

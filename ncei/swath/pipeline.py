@@ -12,6 +12,7 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pandas as pd
 
@@ -20,7 +21,7 @@ from ncei.trackline.file_cells import AGGREGATION_VERSION
 
 from . import exclusions
 from .aggregation import aggregate_cruise
-from .decode import ENVIRONMENT_RELATIVE, MBSYSTEM_VERSION, decode
+from .decode import ENVIRONMENT_RELATIVE, MBSYSTEM_VERSION, GzipCorruptionError, decode
 from .selection import BOUNDS, COUNTS, DEPTH_COUNTS, SELECTION_RULE, STAGE_COUNTS, depth_sign, grid_candidates
 from .source_summary import source_summary
 from .format_times import format_time_summary
@@ -33,12 +34,37 @@ def write_json(path: Path, value: dict) -> None:
     atomic_write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", path)
 
 
-def process_file(source: Source, *, temp: Path, invalid_pings: dict, environment: Path) -> dict:
+def gzip_source_integrity(source: Source, ledger: Path) -> dict:
+    """Compare an invalid gzip stream with its successful download record."""
+    records = pd.read_parquet(ledger, columns=["source_url", "bytes", "sha256"], filters=[
+        ("survey_id", "=", source.cruise), ("channel", "=", "platforms_tree"), ("status", "=", "ok"),
+    ])
+    tail = "/" + source.path.relative_to(source.directory).as_posix()
+    matches = records[records.source_url.map(lambda url: unquote(urlsplit(url).path).endswith(tail))]
+    digest = hashlib.sha256()
+    with source.path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    expected = matches.iloc[-1] if len(matches) else None
+    size = source.path.stat().st_size
+    checksum = digest.hexdigest()
+    agrees = (expected is not None and size == expected["bytes"] and checksum == expected["sha256"])
+    return {
+        "status": "source_gzip_corrupt" if agrees else "download_mismatch",
+        "source_url": expected["source_url"] if expected is not None else None,
+        "observed_bytes": size, "observed_sha256": checksum,
+        "expected_bytes": int(expected["bytes"]) if expected is not None else None,
+        "expected_sha256": expected["sha256"] if expected is not None else None,
+    }
+
+
+def process_file(source: Source, *, temp: Path, invalid_pings: dict, environment: Path, ledger: Path = LEDGER) -> dict:
     started = time.monotonic()
     row = {
         "cruise": source.cruise, "filekey": source.filekey, "file_ordinal": source.file_ordinal,
         "relpath": str(source.relpath), "source_path": str(source.path), "mb_format": source.mb_format,
         "format_note": source.format_note, "raw_bytes": source.bytes,
+        "format_correction": source.format_note if source.format_note.startswith("SeaBeam SB2100RW record label") else None,
         "status": "unsupported", "error_detail": "",
         "ping_time_start_us": None, "ping_time_end_us": None,
         "n_source_pings": 0, "n_invalid_navigation_pings": 0,
@@ -48,6 +74,8 @@ def process_file(source: Source, *, temp: Path, invalid_pings: dict, environment
     if source.supported:
         try:
             beams = decode(source, temp, environment)
+        except GzipCorruptionError as error:
+            row.update(gzip_source_integrity(source, ledger), error_detail="".join(traceback.format_exception(error)))
         except (ValueError, OSError, RuntimeError) as error:
             row.update(status="failed", error_detail="".join(traceback.format_exception(error)))
         else:
@@ -60,7 +88,7 @@ def process_file(source: Source, *, temp: Path, invalid_pings: dict, environment
 
 
 def process_cruise(cruise: str, sources: list[Source], output: Path,
-                   invalid_pings: dict, workers: int, data_root: Path = ROOT) -> tuple[list[dict], dict]:
+                   invalid_pings: dict, workers: int, data_root: Path = ROOT, ledger: Path = LEDGER) -> tuple[list[dict], dict]:
     started = time.monotonic()
     temp = output / "_tmp" / cruise
     if temp.exists():
@@ -68,7 +96,8 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
     temp.mkdir(parents=True)
     cells = output / "cells_1min" / f"{cruise}.parquet"
     cells.unlink(missing_ok=True)
-    process = partial(process_file, temp=temp, invalid_pings=invalid_pings, environment=data_root / ENVIRONMENT_RELATIVE)
+    process = partial(process_file, temp=temp, invalid_pings=invalid_pings,
+                      environment=data_root / ENVIRONMENT_RELATIVE, ledger=ledger)
     if workers == 1:
         rows = list(map(process, sources))
     else:
@@ -85,7 +114,7 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         values = [row[name] for row in rows if row[name] is not None]
         bounds[name] = (min if "_min" in name else max)(values) if values else None
     ok = [row for row in rows if row["status"] == "ok"]
-    failed = sum(row["status"] == "failed" for row in rows)
+    failed = sum(row["status"] in {"failed", "download_mismatch"} for row in rows)
     unsupported = sum(row["status"] == "unsupported" for row in rows)
     formats = sorted({row["mb_format"] for row in ok})
     directories = sorted({source.directory for source in sources})
@@ -95,9 +124,11 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         **source_summary(cruise, formats, directories, counts, bounds, sign_name, data_root),
         **counts, "cruise": cruise, "sign_flip": sign, "mb_formats": formats,
         "n_files": len(rows), "n_unsupported_files": unsupported, "n_failed_files": failed,
+        "n_source_gzip_corrupt": sum(row["status"] == "source_gzip_corrupt" for row in rows),
+        "n_download_mismatch": sum(row["status"] == "download_mismatch" for row in rows),
         "n_missing_sources": sum(source.bytes == 0 and not source.path.is_file() for source in sources), "raw_bytes": sum(row["raw_bytes"] for row in rows),
         "n_cells": 0, "cells_path": None,
-        "status": "failed" if failed or not sources else "completed" if ok else "no_usable_files",
+        "status": "failed" if failed else "completed" if ok else "no_usable_files",
     }
     if summary["format_overlaps"] and not failed:
         summary["status"] = "format_overlap"
@@ -119,8 +150,10 @@ def checkpoint(output: Path, rows: list[dict], summary: dict) -> None:
     shutil.rmtree(output / "_tmp" / cruise)
 
 
-def publish_manifests(output: Path) -> None:
-    checkpoints = sorted((output / "_checkpoints").glob("*.json"))
+def publish_manifests(output: Path, cruises: list[str] | None = None) -> None:
+    directory = output / "_checkpoints"
+    checkpoints = (sorted(directory.glob("*.json")) if cruises is None else
+                   sorted(path for cruise in cruises if (path := directory / f"{cruise}.json").is_file()))
     if not checkpoints:
         return
     records = [json.loads(path.read_text()) for path in checkpoints]
@@ -142,6 +175,11 @@ def publish_manifests(output: Path) -> None:
                 if column in frame:
                     frame[column] = frame[column].astype("Int64")
         atomic_write_parquet(frame.sort_values(order), path)
+        if name == "files":
+            pending = frame[frame.status.eq("download_mismatch")] if "status" in frame else frame
+            columns = ["cruise", "source_path", "source_url", "mb_format", "raw_bytes", "observed_bytes",
+                       "observed_sha256", "expected_bytes", "expected_sha256", "error_detail"]
+            atomic_write_parquet(pending.reindex(columns=columns), output / "download_mismatches.parquet")
     for path in checkpoints:
         path.unlink()
 
@@ -188,20 +226,23 @@ def prepare_run(output: Path, roots: list[Path], resume: bool,
     return invalid_pings
 
 
-def record_invocation(output: Path, targets: list[str], ledger: Path, workers: int, resume: bool) -> None:
+def record_invocation(output: Path, targets: list[str], ledger: Path, workers: int, resume: bool, *, rerun: bool) -> None:
     with (output / "run_invocations.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({
             "started_at_utc": datetime.now(timezone.utc).isoformat(),
             "cruises": targets, "ledger": str(ledger), "workers": workers, "resume": resume,
+            "rerun_cruises": targets if rerun else [],
+            "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         }) + "\n")
 
 
 def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path, Path]]], invalid_pings: dict,
-        workers: int, resume: bool, data_root: Path = ROOT) -> int:
+        workers: int, resume: bool, data_root: Path = ROOT, *, rerun: bool = False, ledger: Path = LEDGER) -> int:
     failures = 0
     try:
         for cruise in targets:
-            if resume and (output / "_completed" / cruise).is_file():
+            marker = output / "_completed" / cruise
+            if resume and not rerun and marker.is_file():
                 remaining = output / "_tmp" / cruise
                 if remaining.exists():
                     shutil.rmtree(remaining)
@@ -209,13 +250,16 @@ def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path
             if shutil.disk_usage(data_root).free < FREE_BYTES_MIN:
                 print(f"Stopped before {cruise}: data2 has less than 300 GB free", flush=True)
                 break
-            rows, summary = process_cruise(cruise, discover(cruise, directories[cruise], data_root / "ncei/derived/mb_round2"),
-                                           output, invalid_pings, workers, data_root)
+            inputs = discover(cruise, directories[cruise], data_root / "ncei/derived/mb_round2")
+            if rerun:
+                marker.unlink(missing_ok=True)
+                (output / "_checkpoints" / f"{cruise}.json").unlink(missing_ok=True)
+            rows, summary = process_cruise(cruise, inputs, output, invalid_pings, workers, data_root, ledger)
             checkpoint(output, rows, summary)
             failures += summary["status"] == "failed"
             print(f"{cruise}: {summary['status']}; {summary['n_rows']:,} beams; "
                   f"{summary['n_selected']:,} selected; {summary['n_cells']:,} cells; "
                   f"{summary['runtime_seconds']:.2f} s", flush=True)
     finally:
-        publish_manifests(output)
+        publish_manifests(output, targets if rerun else None)
     return int(failures > 0)

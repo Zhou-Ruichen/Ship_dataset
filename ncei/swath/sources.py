@@ -19,23 +19,48 @@ RAW_ROOTS = (
 LEDGER = ROOT / "ncei/manifests/round2_download_log.parquet"
 HISTORICAL = ROOT / "ncei/derived/mb_round2"
 OUTPUT = ROOT / "ncei/derived/swath_rebuild_20261112"
-SUPPORTED_FORMATS = {11, 15, 21, 32, 41, 57, 58, 84, 121}
+SUPPORTED_FORMATS = {11, 15, 21, 32, 41, 43, 57, 58, 59, 84, 94, 121, 183, 261}
+UNSUPPORTED_REASONS = {
+    51: "MBIO beam flags do not use the source Simrad quality byte",
+    56: "MB-System 5.8.3beta16 mblist aborts with double free or corruption",
+    162: "ASCII XYZ does not contain ping times",
+    163: "ASCII YXZ does not contain ping times",
+    201: "MBIO beam flags are not equivalent to the source HYSWEEP quality values",
+}
 MB_SUFFIX = re.compile(r"\.mb(\d+)$")
-RAW_SUFFIXES = {".all": 58, ".rc00": 15}
+ADDITIONAL_SUFFIXES = {".kmall": 261, ".gsf": 121, ".rec": 41}
+RAW_SUFFIXES = {".all": 58, ".rc00": 15, **ADDITIONAL_SUFFIXES}
+SB2100RW_LABELS = (b"SB2100TR", b"SB2100PR", b"SB2100DR", b"SB2100SS")
 
 
 def file_key(relpath: Path) -> str:
     return hashlib.sha256(relpath.as_posix().encode()).hexdigest()[:16]
 
 
-def format_of(path: Path) -> tuple[int | None, str]:
-    """Resolve filename formats before probing suffixless gzip files."""
+def format_of(path: Path, historical_format: int | None = None,
+              historical_note: str = "") -> tuple[int | None, str]:
+    """Resolve source formats while retaining historical identities."""
     stem = path.name.lower().removesuffix(".gz")
+    suffix = Path(stem).suffix
+    if suffix in ADDITIONAL_SUFFIXES:
+        return ADDITIONAL_SUFFIXES[suffix], f"suffix {suffix}"
+    if historical_format == 43 or (historical_format is None and suffix == ".mb43"):
+        opener = gzip.open if path.suffix.lower() == ".gz" else Path.open
+        try:
+            with opener(path, "rb") as stream:
+                head = stream.read(8)
+        except (OSError, EOFError) as error:
+            return 43, f"MB43 header unreadable: {error}"
+        if head in SB2100RW_LABELS:
+            return 41, f"SeaBeam SB2100RW record label {head.decode('ascii')}"
+    if historical_format is not None:
+        return historical_format, historical_note
     if match := MB_SUFFIX.search(stem):
         return int(match[1]), f"suffix {match[0]}"
-    if Path(stem).suffix in RAW_SUFFIXES:
-        suffix = Path(stem).suffix
+    if suffix in RAW_SUFFIXES:
         return RAW_SUFFIXES[suffix], f"suffix {suffix}"
+    if path.suffix.lower() == ".gz" and (suffix == ".xyz" or re.fullmatch(r"\.d\d+", suffix)):
+        return None, f"unidentified format: suffix {suffix}.gz"
     if path.suffix.lower() == ".gz":
         try:
             with gzip.open(path, "rb") as stream:
@@ -134,10 +159,7 @@ def discover(cruise: str, directories: list[tuple[Path, Path]],
             fmt = int(row.mb_format) if pd.notna(row.mb_format) else None
             if key in paths:
                 path, directory, _ = paths.pop(key)
-                if fmt is None:
-                    fmt, note = format_of(path)
-                else:
-                    note = row.format_note
+                fmt, note = format_of(path, fmt, row.format_note)
                 size = path.stat().st_size
             else:
                 # Retain missing historical sources so the cruise cannot complete partially.

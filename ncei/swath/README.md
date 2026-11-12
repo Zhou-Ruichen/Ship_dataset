@@ -28,6 +28,34 @@ resolved. Historical extraction manifests supply existing filekeys and
 ordinals. New keys use the SHA-256 prefix of the path relative to the platform tree.
 A file present in both roots is read once, preferring the first root.
 
+## Source formats and quality
+
+`.kmall`, `.gsf` and `.rec` select MB261, MB121 and MB41, respectively, with or
+without `.gz`. A SeaBeam file labeled MB43 whose decoded header contains an
+[SB2100RW record label](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbf_sb2100rw.h#L95)
+uses MB41. This matches [MB-System's .rec format](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mb_format.c#L1706-L1725);
+an explicit `.mb43` suffix alone forces 43 in `mbformat`. Historical filekeys
+and ordinals remain unchanged.
+
+MB43, MB59, MB94, MB183 and MB261 include the numeric MBIO flag `F` in the U3
+listing. U0 membership still defines `good`. Among the remaining U3 rows,
+`F == 1` is `null`; a set low bit and a reason bit in `0xFC` are `flagged`;
+otherwise the state is `unknown`. This follows the pinned version's
+[MBIO flag tests](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mb_status.h#L428-L459).
+The source-to-flag rules below use MB-System 5.8.3beta16.
+
+| Format | Source fields read by MB-System |
+| --- | --- |
+| MB43 | The [binary reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_sb2100bi.c#L1152-L1169) reads a quality character. [SeaBeam extraction](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_sb2100.c#L208-L221) maps space or newline to 0, `0` to 1, and `Q`/`E`/`F` to sonar/manual/filter flags. |
+| MB59 | The [processing-format reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_em710mba.c#L3645-L3662) reads the stored signed MBIO flag byte. A non-null flag stays flagged even when depth is NaN. |
+| MB94 | The [XSE reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_xse.c#L605-L619) maps quality 1 to good, the other values below 8 to sonar flags, 10 to manual, 20 to filter, and 8 and the remaining values to null. |
+| MB183 | The [HSDS2 processing-format reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_hsds2lam.c#L286-L295) reads the stored `pr_beamflag` bytes; [extraction](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_atlas.c#L406-L417) exposes them as MBIO flags. |
+| MB261 | The [KMALL reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_kemkmall.c#L2289-L2297) uses the stored byte if `beamflag_enabled == 1`. [Otherwise](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_kemkmall.c#L2370-L2385), detection type ≥2 is null, type 1 or quality factor [above 50](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_kmbes.h#L181) is sonar flagged, and other detections are good. |
+
+MB56, MB162, MB163, MB201 and MB51 remain unsupported; their reasons are
+recorded in `census.parquet`. `.xyz.gz` and numbered `.d<digits>.gz` files
+remain unidentified.
+
 
 For a separate code worktree, pass the existing data checkout and all external
 inputs as absolute paths:
@@ -89,7 +117,16 @@ share one L2 with sorted labels such as `ncei_mb41_mb58` and `mb41_mb58`.
 Unsupported files remain listed and the supported files can produce L2.
 A supported decoding failure sets cruise status `failed`, produces no L2, and
 the batch proceeds to the next cruise. Exceptions and their tracebacks are
-retained in `files.parquet`.
+retained in `files.parquet`. A cruise with no sources or only unsupported
+sources has status `no_usable_files`.
+
+When gzip reports corrupt compressed data, the file's SHA-256 and byte size
+are compared with its successful platform-tree download record. If both
+match, the file has status `source_gzip_corrupt` and the other files can
+produce L2. A mismatch or missing download record sets `download_mismatch`,
+blocks the cruise L2, and enters `download_mismatches.parquet` for redownload.
+The original gzip error remains in `error_detail`. Cruise summaries record
+`n_source_gzip_corrupt` and `n_download_mismatch`.
 
 ## Products
 
@@ -98,11 +135,12 @@ retained in `files.parquet`.
 | `cells_1min/<cruise>.parquet` | Official 23-column cruise-cell contract |
 | `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, ping-time bounds in UTC integer microseconds |
 | `cruises.parquet` | Cruise status, counts, format intervals and overlaps, elapsed seconds, the former stage-36 source fields |
+| `download_mismatches.parquet` | Files needing redownload, with source URLs, expected and observed sizes and SHA-256 |
 | `run_parameters.json` | Raw roots, selection policy and rule, exclusion-table path and SHA-256, MB-System version and code commit |
-| `run_invocations.jsonl` | Append-only invocation times, cruise lists, ledger paths, workers and resume settings |
+| `run_invocations.jsonl` | Append-only invocation times, cruise and forced-rerun lists, ledger paths, workers, resume settings and code commit |
 | `excluded_pings.parquet` | The default 19 confirmed-invalid source ping identities |
 | `hnro14rr_sensitivity_beams.parquet` | 11,816 diagnosed beam identities, excluded from the default selection rules |
-| `census.parquet` | Cruise/format file counts, bytes, supported status |
+| `census.parquet` | Cruise/format file counts, bytes, supported status, unsupported reason and format correction |
 | `coverage_vs_strict_primary.parquet` | Global and six-region unique-cell coverage against the strict layer |
 | `_completed/<cruise>` | Completed cruise marker used by `--resume` |
 
@@ -124,6 +162,14 @@ cruise in that run's output directory.
 
 `run_parameters.json` also records the HNRO14RR sensitivity-table path and
 SHA-256. The invocation record retains each requested cruise list separately.
+
+Use `run --rerun-cruises ID [ID ...]` or `run --rerun-cruises PATH` to rebuild
+only the given cruises in an existing output root. A list file contains
+whitespace- or comma-separated cruise IDs. This option implies `--resume`
+and takes the place of `--cruises`. Before rebuilding each named cruise it
+removes that cruise's completion marker, old checkpoint and L2; other cruise
+products and checkpoints are retained. Use the same input roots, exclusions,
+and aggregation parameters as the original run.
 
 ## Recreate checked soundings on demand
 
