@@ -1,8 +1,9 @@
 # Rebuild downloaded multibeam cruises
 
 Run from the repository root. The streaming chain decodes one source file at a
-time, applies the current sounding selection, and retains the 1-arcmin cruise
-cells. Raw sources and existing products remain read-only.
+time, resolves source versions, applies sounding and navigation checks, and
+writes 1-arcmin cells for both the cruise and its individual source files.
+Raw sources and the 20261112 product remain read-only.
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -37,8 +38,9 @@ uses MB41. This matches [MB-System's .rec format](https://github.com/dwcaress/MB
 an explicit `.mb43` suffix alone forces 43 in `mbformat`. Historical filekeys
 and ordinals remain unchanged.
 
-MB43, MB56, MB59, MB94, MB183 and MB261 include the numeric MBIO flag `F` in the U3
-listing. U0 membership still defines `good`. Among the remaining U3 rows,
+Every U3 listing includes the numeric MBIO flag `F`. For MB43, MB56, MB59,
+MB94, MB183 and MB261 the flag also classifies the non-good rows below.
+Finite-depth U0 membership defines `good`. Among the remaining U3 rows,
 `F == 1` is `null`; a set low bit and a reason bit in `0xFC` are `flagged`;
 otherwise the state is `unknown`. This follows the pinned version's
 [MBIO flag tests](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mb_status.h#L428-L459).
@@ -67,7 +69,7 @@ python -m ncei.swath run --data-root /mnt/data2/00-Data/ship \
   --raw-root /mnt/data2/00-Data/ship/ncei/raw_round2/platforms_tree \
   --raw-root /mnt/data1/pub/ship/ncei/raw_round2/platforms_tree \
   --exclude-pings /mnt/data2/00-Data/ship/ncei/derived/swath_rebuild_check/reference_final/excluded_pings.parquet \
-  --output-root /mnt/data2/00-Data/ship/ncei/derived/swath_rebuild_20261112 \
+  --output-root /mnt/data2/00-Data/ship/ncei/derived/swath_rebuild_example \
   --workers 32
 ```
 
@@ -75,7 +77,56 @@ python -m ncei.swath run --data-root /mnt/data2/00-Data/ship \
 `ncei/derived/mbsystem_environments/5.8.3beta16-1d9a52ce+48093946/`, historical
 extraction keys, and review records. `--ledger`, `--exclude-pings`, repeatable
 `--raw-root`, and `--output-root` can each point outside the code checkout.
-`coverage` accepts `--strict-path` and `--regions-yaml` for its two references.
+Pass `--mbsystem-environment PATH` to select a different build for `run` or
+`points`. The path contains `bin/gzip` and `build/mbsystem/src/utilities/`.
+`run`, `points`, and `census` require an explicit output root outside the
+20261112 product. `coverage` accepts `--strict-path` and `--regions-yaml`
+for its two references and only prints the results when reading the 20261112
+product directly.
+
+## Source versions
+
+- Prefer filenames with processing suffixes (`p`, `pp`, `.ed`, `.ed.ed`)
+  over explicit processed GSF, MB57/MB59 without edit suffixes, and raw
+  files, in that order. More edit suffixes take priority; at the same edit
+  level MB43 takes precedence over MB41. A trailing `p` after a numeric
+  timestamp, `ShipName`, `.all` or `.rec` is an edit marker. Elsewhere it
+  needs a same-directory filename without the suffix.
+- Within one directory, removing the compression and format suffixes, edit
+  suffixes, and `_raw`/`processed_`/`_processed` markers identifies the same
+  line. The preferred version replaces all pings in its closed source
+  time interval padded by `--version-interval-margin-seconds` (default
+  1 s on each end, based on the 203–312 ms CC_BlockA00 timing differences).
+  From the lower version retain pings outside this interval.
+  For example, EW0202 pairs `00020319074010.mb183` and `00020319074010p.mb183`; AMAT02RR has
+  `stem_raw.all.mb56`, `stem.mb57`, `stemp.mb57`, and NBP0001 has
+  `NBP0001.d055.22.mb41` and `NBP0001.d055.22.ed.mb43`.
+- `level_00/<cruise>_RAW_<sonar>` and
+  `level_01/<cruise>_PROCESSED_<sonar>_{OET,INKFISH}` identify the
+  same sonar when the prefix, sonar model and any other qualifiers agree.
+  NA176 pairs EM302 `.all` with OET `.gsf`; DG2301_Leg4 pairs EM124
+  `.kmall` with INKFISH `.gsf`. A model-specific directory such as `em120`
+  or `reson8101` also identifies the sonar for the files within that
+  directory. Compare different line names only within these established
+  identities, using one-to-one UTC ping matches within 1 ms, preferring
+  exact times. Unrelated directories or sonar identities never merge on
+  timestamp alone.
+- A same-line conversion without an explicit processing label is lower
+  priority than the sonar file unless there is processing evidence. Evidence
+  includes manual/filter MBIO flag kinds absent from the raw file, GSF
+  `TIDE_COMPENSATED=YES`, `DEPTH_CALCULATION=CORRECTED`, `RAY_TRACING=YES`,
+  nonzero non-null tide correctors, or GSF ignore-ping bits. For example,
+  CC_BlockA00 `stem.gsf.mb121` has documented tide compensation and takes
+  precedence over `stem.XTF.mb84` within its interval. This does not assume
+  a common tidal datum or change source timestamps.
+
+`files.parquet` records the version role and source/adopted/replaced ping
+counts. `version_pairs` on the lower-ranked file records the preferred
+filekey, preferred interval, and the minimum, median and maximum signed
+offset (nearest preferred time minus lower-version time, µs). `cruises.parquet`
+has `n_adopted_pings_<role>` totals before sounding and navigation filtering.
+Cross-format time overlaps remain diagnostic fields and do not block L2.
+Use `--no-version-selection` to compare results without replacement.
 
 ## Selection and aggregation
 
@@ -88,34 +139,62 @@ with these four columns. `--no-exclusions` reproduces the numerical navigation
 selection for comparison.
 
 Source navigation is read using `mblist -P1 -L0 -U3 -OMNXYzH` without `-MA`.
-Beam listings use `-MA -U3/-U0 -OMN#XYzH`. U0 membership defines native good
-quality. Navigation joins use integer UTC microseconds and native ping
-counter. Repeated counters at different times remain distinct. Missing keys,
-duplicate identities, inconsistent order, and U0/U3 value disagreement fail
-the source file. MB84 requires its original uncompressed filename's `.prj`.
+Beam listings use `-MA -U3 -OMN#XYzHF` and `-MA -U0 -OMN#XYzH`.
+Match U3 groups to navigation in source record order using UTC microseconds,
+the native ping counter, and the reset of the beam index. The good U3 flag
+slots identify the corresponding U0 rows in that same order. Repeated
+navigation keys are discarded only when the two beam listings and navigation
+are identical. Signed `nan` values are read; a nonfinite depth in U0 rejects
+that sounding rather than the file. MB84 reads `NavUnits` from the XTF header:
+longitude and latitude in degrees need no `.prj`; projected coordinates in
+metres require the original uncompressed filename's `.prj`.
+For degree-coordinate XTF, the file manifest compares the number of complete
+type-2 bathymetry packets with the number of listed pings. A short listing
+is `decoded_partial`; its diagnostics appear in `files.parquet`. Its soundings
+do not enter file or cruise cells, and its incomplete coverage cannot replace
+readable pings from another version.
+For degree-coordinate XTF, a negative listed source time is retained as
+`invalid_source_time` for record alignment only. It is excluded from version
+coverage and gridding, and the file is marked `decoded_partial`.
 
 Beam longitude is normalized to `[-180, 180)`. The basic checks accept finite
 longitude and latitude, latitude in `[-90, 90]`, and positive depth up to
 11,500 m. Cruise-wide depth sign follows the 10-25 convention: at least 95%
 negative finite depths, including zeros in the denominator, flips the sign;
 otherwise it is unchanged. Numerical source navigation rejects nonfinite,
-out-of-range, and exactly `(0, 0)` coordinates. No radius or speed threshold
-enters selection.
+out-of-range, and exactly `(0, 0)` coordinates. For consecutive valid fixes
+with a positive time difference, calculate great-circle distance divided
+by elapsed time. Reject the ending ping for speed above
+`--max-navigation-speed-kmh` (default `40`; `0` disables rejection). This
+check uses source record order and does not bridge invalid or non-increasing
+navigation. An isolated displaced fix can reject both that fix and the
+return-to-track fix. The file manifest records the number of measured
+segments, rejected pings, speed P25/P50/P75/P95/P99, and maximum in km/h.
+
+In the absence of an already applied edit version, apply an adjacent
+same-name `.esf` if the `.par` file enables it (`EDITSAVEMODE 1`). The
+source's terminal `.mbNN` archive label can be omitted from sidecar names,
+as with KN145L4's `sb199411191020.rec.mb41.gz` and `.rec.par`/`.rec.esf`.
+ESF edits match source time, beam number and repeated-time ping
+multiplicity. Both flagging and restoration of finite soundings are counted
+on adopted pings. Use `--no-archive-esf` to omit archived edits.
+
+`mbclean` is off by default. Add `--mbclean-arg=OPTION` for each option
+(for example, `--mbclean-arg=-B10/500` in a test). It only runs on raw
+files with adopted pings. The input is linked or decompressed in a temporary
+directory, with a copy of the enabled archived ESF when present. The final
+ESF is applied to the native flags. No input-directory files are created.
 
 Temporary parquet shards retain candidate longitude, latitude, and raw depth
-for both possible depth signs. Once all files complete, the cruise depth sign
-is applied and `ncei.trackline.file_cells.aggregate_track_file` computes the
-same 23 output columns as the 10-25 official product, including the median of
-all selected soundings, the median of unique exact triples, and duplicate
-ratio. Large cruises are partitioned by complete cells before invoking that
-aggregator, so one cell's soundings and their order are preserved. Temporary files live under `<output-root>/_tmp/<cruise>/` and are removed
-after the cruise checkpoint is written. No staging or L1 products are written
-by `run`.
-
-For multiple supported formats, each format's file ping-time intervals are
-merged into a union and the unions are intersected pairwise. Temporal overlap
-sets cruise status `format_overlap` and produces no L2. Non-overlapping formats
-share one L2 with sorted labels such as `ncei_mb41_mb58` and `mb41_mb58`.
+for both possible depth signs. Once all files complete, use the depths from
+adopted pings to determine the cruise depth sign. Both products use
+`ncei.trackline.file_cells.aggregate_points` for the original 23 columns
+and add linearly interpolated `q25_depth_m` and `q75_depth_m`. Large cruises
+are partitioned by complete cells so each cell keeps its sounding order.
+Use `--no-file-cells` to omit per-file grid output. Temporary files live
+under `<output-root>/_tmp/<cruise>/` and are removed after the checkpoint.
+Formats with adopted pings contribute to L2 source labels such as
+`ncei_mb41_mb58` and `mb41_mb58`.
 Unsupported files remain listed and the supported files can produce L2.
 A supported decoding failure sets cruise status `failed`, produces no L2, and
 the batch proceeds to the next cruise. Exceptions and their tracebacks are
@@ -134,11 +213,12 @@ The original gzip error remains in `error_detail`. Cruise summaries record
 
 | Path below the output root | Contents |
 | --- | --- |
-| `cells_1min/<cruise>.parquet` | Official 23-column cruise-cell contract |
-| `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, ping-time bounds in UTC integer microseconds |
+| `cells_1min/<cruise>.parquet` | Cruise cells: original 23 columns plus q25 and q75 |
+| `file_cells_1min/<cruise>/<filekey>.parquet` | Cells for each file with selected soundings, including both quartiles and `filekey` |
+| `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, version and speed diagnostics, ping-time bounds in UTC integer microseconds |
 | `cruises.parquet` | Cruise status, counts, format intervals and overlaps, MB-System version and environment path, elapsed seconds, the former stage-36 source fields |
 | `download_mismatches.parquet` | Files needing redownload, with source URLs, expected and observed sizes and SHA-256 |
-| `run_parameters.json` | Raw roots, selection policy and rule, exclusion-table path and SHA-256, MB-System environment and change history, code commit |
+| `run_parameters.json` | Raw roots, selection rule, exclusion-table path and SHA-256, quality parameters, MB-System environment, code commit |
 | `run_invocations.jsonl` | Append-only invocation times, cruise and forced-rerun lists, ledger paths, workers, resume settings and code commit |
 | `excluded_pings.parquet` | The default 19 confirmed-invalid source ping identities |
 | `hnro14rr_sensitivity_beams.parquet` | 11,816 diagnosed beam identities, excluded from the default selection rules |
@@ -151,12 +231,15 @@ The original gzip error remains in `error_detail`. Cruise summaries record
 `format_overlaps`. `format_overlap_us` sums pairwise overlap durations.
 A shared endpoint counts as overlap even when the duration is zero.
 `n_pass_basic`, `n_selected_basic_native_good`,
-`n_selected_before_exclusions`, `n_excluded_selected_beams`, and `n_selected`
-record the successive selection counts. `n_excluded_beams` counts all beams
-belonging to the listed invalid pings, including already rejected beams.
+`n_selected_before_exclusions` and `n_excluded_selected_beams` describe basic,
+native, numerical-navigation and exact ping checks. New count columns then
+record version replacement, removal/restoration by archived ESF and mbclean,
+and speed rejection, in that order. `n_selected` is the final count.
+`n_excluded_beams` includes all soundings on the reviewed invalid pings.
 
 `--resume` requires matching input roots, selection, exclusion-table contents,
-and aggregation parameters. Each invocation can extend the cruise list;
+quality settings, aggregation parameters and MB-System environment.
+Each invocation can extend the cruise list;
 completed cruises are skipped and an incomplete cruise is rebuilt from its raw files. Interrupted
 manifest updates are recovered from `_checkpoints/`. Workers may change on
 resume. Existing L2 files are replaced only while rebuilding an incomplete
@@ -165,14 +248,8 @@ cruise in that run's output directory.
 `run_parameters.json` also records the HNRO14RR sensitivity-table path and
 SHA-256. The invocation record retains each requested cruise list separately.
 
-The verified switch from the original MB-System environment to
-`5.8.3beta16-1d9a52ce+48093946` is permitted on resume. MB56 and MB57
-samples decode with the patch. The six comparison formats have 18 of 18
-byte-identical listings, as recorded in the
-[MB-System verification report](../../.trellis/tasks/11-12-swath-streaming-rebuild/mbsystem_fix.md).
-`run_parameters.json` records this evidence and the previous environment.
-When manifests are published, cruise rows written before the switch retain
-the original environment; newly processed rows record the patched one.
+Use a new output root when changing the MB-System environment or quality
+settings. The 20261112 run remains at its original location.
 
 Use `run --rerun-cruises ID [ID ...]` or `run --rerun-cruises PATH` to rebuild
 only the given cruises in an existing output root. A list file contains
@@ -195,7 +272,9 @@ python -m ncei.swath points --cruise HNRO07RR \
 
 `points_checked/<cruise>.parquet` retains all decoded soundings, their quality
 and checks, using the 10-25 `points_checked` column contract. Its selection
-boolean applies the current ping exclusions. File and geographic restrictions
+boolean applies basic, native, numerical-navigation and exact ping checks.
+This is a decoded sounding diagnostic, not the source-version and ESF-filtered
+selection used by `run`. File and geographic restrictions
 limit the delivered rows; cruise-wide depth sign and original point ordinals
 are retained. `--files` accepts filekeys, filenames, historical relative paths,
 or absolute source paths. Bounds are west, south, east, north and include both

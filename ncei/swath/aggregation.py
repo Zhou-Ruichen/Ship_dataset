@@ -11,13 +11,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from _common.file_io import atomic_write_parquet
-from ncei.trackline.file_cells import aggregate_track_file
+from ncei.trackline.file_cells import _encode_cell_key, aggregate_points, attach_constant_cols
 
 TARGET_PARTITION_ROWS = 40_000_000
 AGG_SCHEMA = pa.schema([
     ("lon", pa.float64()), ("lat", pa.float64()), ("depth_m_positive_down", pa.float64()),
     ("point_check_pass_basic", pa.bool_()),
 ])
+QUARTILE_COLUMNS = ["q25_depth_m", "q75_depth_m"]
 
 
 def source_labels(formats: list[int]) -> tuple[str, str]:
@@ -66,26 +67,50 @@ def partition_inputs(shards: list[Path], work: Path, sign: int, n_parts: int) ->
     return list(paths.values())
 
 
+def aggregate_cells(points: pd.DataFrame, cruise: str, formats: list[int]) -> pd.DataFrame:
+    cells = aggregate_points(points)
+    source_type, completeness = source_labels(formats)
+    result = attach_constant_cols(cells, track_id=cruise.lower(), source_type=source_type,
+                                  source_completeness=completeness, instrument_class_pred="multibeam",
+                                  branch="multibeam_ncei", manual_review_flag=False)
+    if points.empty:
+        return result.assign(**{name: pd.Series(dtype=float) for name in QUARTILE_COLUMNS})
+    lon_bin = np.floor((points.lon.to_numpy() + 180.0) * 60.0).astype(np.int64)
+    lat_bin = np.floor((points.lat.to_numpy() + 90.0) * 60.0).astype(np.int64)
+    quantiles = (points.depth_m_positive_down.groupby(_encode_cell_key(lon_bin, lat_bin), sort=False)
+                 .quantile([0.25, 0.75]).unstack())
+    quantiles = quantiles.reindex(_encode_cell_key(cells.lon_bin.to_numpy(), cells.lat_bin.to_numpy()))
+    return result.assign(**dict(zip(QUARTILE_COLUMNS, quantiles.to_numpy().T)))
+
+
+def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_format: int, sign: int) -> int:
+    points = pd.read_parquet(shard)
+    points["depth_m_positive_down"] = points.pop("depth_raw") * sign
+    points = points[points.depth_m_positive_down > 0]
+    cells = aggregate_cells(points, cruise, [mb_format]).assign(filekey=filekey)
+    atomic_write_parquet(cells, output / f"{filekey}.parquet")
+    return len(cells)
+
+
 def aggregate_cruise(shards: list[Path], work: Path, output: Path, cruise: str,
                      formats: list[int], sign: int, n_selected: int) -> dict:
     """Apply the canonical aggregation to disjoint groups of complete cells."""
     n_parts = max(1, (n_selected + TARGET_PARTITION_ROWS - 1) // TARGET_PARTITION_ROWS)
     inputs = partition_inputs(shards, work, sign, n_parts)
-    source_type, completeness = source_labels(formats)
     cell_paths = []
     n_cells = n_points = 0
     for i, path in enumerate(inputs):
         destination = output if len(inputs) == 1 else work / f"cells-{i}.parquet"
-        result = aggregate_track_file(
-            input_path=path, output_path=destination, track_id=cruise.lower(),
-            source_type=source_type, source_completeness=completeness,
-            instrument_class_pred="multibeam", branch="multibeam_ncei", manual_review_flag=False,
-            overwrite=False, batch_size=500_000,
-        )
+        columns = ["lon", "lat", "depth_m_positive_down"]
+        points = pd.concat([batch.to_pandas() for batch in pq.ParquetFile(path).iter_batches(
+            batch_size=500_000, columns=columns)], ignore_index=True) if pq.ParquetFile(path).metadata.num_rows else (
+                pd.DataFrame(columns=columns))
+        result = aggregate_cells(points, cruise, formats)
+        atomic_write_parquet(result, destination)
         path.unlink()
         cell_paths.append(destination)
-        n_cells += result["n_cells"]
-        n_points += result["n_selected"]
+        n_cells += len(result)
+        n_points += int(result.n_points_pass.sum())
     if len(cell_paths) > 1:
         frames = [pd.read_parquet(path) for path in cell_paths]
         atomic_write_parquet(pd.concat(frames, ignore_index=True).sort_values("cell_id"), output)

@@ -15,7 +15,10 @@ STATES = ("good", "flagged", "null", "unknown")
 DEPTH_COUNTS = ("n_depth_pos", "n_depth_neg", "n_depth_zero", "n_depth_nan")
 STAGE_COUNTS = (
     "n_pass_basic", "n_selected_basic_native_good", "n_selected_before_exclusions",
-    "n_excluded_selected_beams", "n_selected",
+    "n_excluded_selected_beams", "n_version_replaced_selected_beams",
+    "n_archive_esf_removed_selected_beams", "n_archive_esf_restored_selected_beams",
+    "n_mbclean_removed_selected_beams", "n_mbclean_restored_selected_beams",
+    "n_navigation_speed_rejected_selected_beams", "n_selected",
 )
 COUNTS = (
     "n_rows", "n_finite_position", *DEPTH_COUNTS, *(f"n_{state}" for state in STATES),
@@ -72,12 +75,17 @@ def limits(values: np.ndarray) -> tuple[float | None, float | None]:
     return (float(values.min()), float(values.max())) if len(values) else (None, None)
 
 
-def grid_candidates(beams: pd.DataFrame, identities: set[tuple[int, int, int]]) -> tuple[pd.DataFrame, dict]:
+def grid_candidates(beams: pd.DataFrame, identities: set[tuple[int, int, int]], *,
+                    replaced: np.ndarray | bool = False, archive_good: np.ndarray | None = None,
+                    clean_good: np.ndarray | None = None, speed_rejected: np.ndarray | bool = False
+                    ) -> tuple[pd.DataFrame, dict]:
     """Keep candidate triples of either depth sign until the cruise sign is known."""
     lon, lat, depth = (beams[name].to_numpy() for name in ("lon", "lat", "depth_raw"))
     nav_valid = beams.valid_ping_navigation.to_numpy()
     quality = beams.native_quality_state
     good = quality.eq("good").to_numpy()
+    archive_good = good if archive_good is None else archive_good
+    clean_good = archive_good if clean_good is None else clean_good
     excluded = excluded_pings(beams, identities)
     finite_position = np.isfinite(lon) & np.isfinite(lat)
     counts = {
@@ -95,7 +103,14 @@ def grid_candidates(beams: pd.DataFrame, identities: set[tuple[int, int, int]]) 
         basic = basic_checks(lon, lat, depth * sign)["point_check_pass_basic"]
         basic_good = basic & good
         valid = basic_good & nav_valid
-        stages = (basic, basic_good, valid, valid & excluded, valid & ~excluded)
+        eligible = basic & nav_valid & ~excluded & ~np.asarray(replaced)
+        stages = (
+            basic, basic_good, valid, valid & excluded, valid & ~excluded & replaced,
+            eligible & good & ~archive_good, eligible & ~good & archive_good,
+            eligible & archive_good & ~clean_good, eligible & ~archive_good & clean_good,
+            eligible & clean_good & speed_rejected, eligible & clean_good & ~np.asarray(speed_rejected),
+        )
         counts[name] = {key: int(mask.sum()) for key, mask in zip(STAGE_COUNTS, stages)}
-    candidate = basic_checks(lon, lat, np.abs(depth))["point_check_pass_basic"] & good & nav_valid & ~excluded
+    candidate = (basic_checks(lon, lat, np.abs(depth))["point_check_pass_basic"] & clean_good & nav_valid & ~excluded
+                 & ~np.asarray(replaced) & ~np.asarray(speed_rejected))
     return beams.loc[candidate, ["lon", "lat", "depth_raw"]], counts

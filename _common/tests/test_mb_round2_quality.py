@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import gzip
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,8 +37,10 @@ class StreamingSwathTest(unittest.TestCase):
     def test_quality_stages_and_exact_ping_exclusion(self):
         frame = beams()
         triples, counts = selection.grid_candidates(frame, {(4, 1_000_004, 5)})
-        self.assertEqual(counts['positive'], dict(n_pass_basic=4, n_selected_basic_native_good=2,
-                         n_selected_before_exclusions=2, n_excluded_selected_beams=1, n_selected=1))
+        expected = dict.fromkeys(selection.STAGE_COUNTS, 0)
+        expected.update(n_pass_basic=4, n_selected_basic_native_good=2, n_selected_before_exclusions=2,
+                        n_excluded_selected_beams=1, n_selected=1)
+        self.assertEqual(counts['positive'], expected)
         self.assertEqual(counts['n_excluded_beams'], 1)
         self.assertEqual(triples.depth_raw.tolist(), [2000.])
         self.assertFalse(selection.excluded_pings(frame, {(4, 1_000_003, 5)}).any())
@@ -64,7 +67,7 @@ class StreamingSwathTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'empty.tsv'
             path.touch()
-            result = decode.read_beams(path, allow_null_depth=False)
+            result = decode.read_beams(path)
             self.assertTrue(result.empty)
 
     def test_u0_exact_join_retains_native_good_with_invalid_navigation(self):
@@ -74,6 +77,7 @@ class StreamingSwathTest(unittest.TestCase):
             ['2.000001', 1, 0, 1., 2., 110., 0.],
         ], columns=decode.BEAM_COLUMNS)
         good = all_beams.iloc[[0]].copy()
+        all_beams["mbio_flag"] = [0, 1, 5]
         nav = pd.DataFrame({
             'ping_navigation_record_index': [0, 1], 'epoch_us': [1_000_001, 2_000_001],
             'native_ping_counter': [1, 1], 'ping_lon': [0., 1.], 'ping_lat': [0., 2.],
@@ -84,7 +88,7 @@ class StreamingSwathTest(unittest.TestCase):
         self.assertTrue(np.isnan(result.loc[0, 'lon']))
         self.assertTrue(np.isnan(result.loc[0, 'lat']))
         self.assertEqual(result.parser_ping_index.tolist(), [0, 0, 1])
-        with self.assertRaisesRegex(ValueError, 'duplicate U0'):
+        with self.assertRaisesRegex(ValueError, 'ordered good U3 slots'):
             decode.join_beams(all_beams, pd.concat([good, good]), nav)
         bad = good.copy()
         bad.loc[:, 'depth_raw'] = 101.
@@ -121,10 +125,13 @@ class StreamingSwathTest(unittest.TestCase):
             frame = beams()
             frame.attrs.update(ping_time_start_us=1_000_000, ping_time_end_us=1_000_004,
                                n_source_pings=5, n_invalid_navigation_pings=0)
-            def mock_decode(record, _temp, _environment):
+            def mock_decode(record, _temp, _environment, *, retain_navigation):
                 if record.filekey == 'key':
                     raise ValueError('source failure')
-                return frame
+                decoded = frame.copy()
+                decoded.attrs["navigation"] = frame[["ping_navigation_record_index", "epoch_us", "ping_lon",
+                                                    "ping_lat", "valid_ping_navigation"]]
+                return decoded
             directories = {'TEST': [root], 'NEXT': [root]}
             with patch.object(pipeline, 'discover', side_effect=[[bad], [next_source]]), \
                     patch.object(pipeline, 'decode', side_effect=mock_decode):
@@ -196,7 +203,8 @@ class StreamingSwathTest(unittest.TestCase):
             self.assertEqual(cells.median_depth_m.iloc[0], 100.)
             self.assertEqual(cells.median_depth_m_unique_triples.iloc[0], 200.)
             self.assertEqual(cells.n_unique_triples.iloc[0], 2)
-            self.assertEqual(len(cells.columns), 23)
+            self.assertEqual(len(cells.columns), 25)
+            self.assertEqual(cells.loc[0, ["q25_depth_m", "q75_depth_m"]].tolist(), [100., 200.])
 
     def test_checked_points_keep_ieee_nan_and_historical_version(self):
         frame = beams()
@@ -236,20 +244,25 @@ class StreamingSwathTest(unittest.TestCase):
         self.assertEqual(summary['format_overlap_us'], 0)
         self.assertEqual(aggregation.source_labels([41, 58]), ('ncei_mb41_mb58', 'mb41_mb58'))
 
-    def test_multiformat_overlap_stops_cruise_without_l2(self):
+    def test_multiformat_overlap_keeps_distinct_sonars(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             records = [source(root, 41, 'first'), source(root, 58, 'second')]
             frame = beams()
-            frame.attrs.update(ping_time_start_us=1_000_000, ping_time_end_us=1_000_004)
-            with patch.object(pipeline, 'decode', return_value=frame):
+            frame.attrs.update(ping_time_start_us=1_000_000, ping_time_end_us=1_000_004,
+                               navigation=frame[["ping_navigation_record_index", "epoch_us", "ping_lon",
+                                                 "ping_lat", "valid_ping_navigation"]])
+            with patch.object(pipeline, 'decode', side_effect=lambda *args, **kwargs: frame.copy()):
                 rows, summary = pipeline.process_cruise('TEST', records, root, {}, 1)
-            self.assertEqual(summary['status'], 'format_overlap')
+            self.assertEqual(summary['status'], 'completed')
             self.assertEqual(summary['format_overlap_us'], 4)
             self.assertEqual(summary['formats'], [41, 58])
-            self.assertFalse((root / 'cells_1min/TEST.parquet').exists())
+            self.assertEqual(summary["n_version_replaced_pings"], 0)
+            self.assertTrue((root / 'cells_1min/TEST.parquet').exists())
+            file_cells = pd.read_parquet(root / 'file_cells_1min/TEST/first.parquet')
+            self.assertEqual(file_cells.filekey.unique().tolist(), ["first"])
             pipeline.checkpoint(root, rows, summary)
-            self.assertFalse((root / '_completed/TEST').exists())
+            self.assertTrue((root / '_completed/TEST').exists())
             self.assertFalse((root / '_tmp/TEST').exists())
 
     def test_points_subset_retains_whole_cruise_indices_and_sign(self):
@@ -265,11 +278,19 @@ class StreamingSwathTest(unittest.TestCase):
             self.assertEqual(set(result.filekey), {'second'})
             self.assertEqual(result[selection.SELECTION_COLUMN].sum(), 2)
 
-    def test_mb84_requires_its_original_projection(self):
+    def test_mb84_uses_projection_only_for_projected_navigation(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
+            record = source(root, 84)
+            header = bytearray(1024)
+            header[0] = 123
+            record.path.write_bytes(gzip.compress(header))
             with self.assertRaises(FileNotFoundError):
-                decode.prepare_input(source(root, 84), root)
+                decode.prepare_input(record, root)
+            header[164] = 3
+            record.path.write_bytes(gzip.compress(header))
+            self.assertEqual(decode.prepare_input(record, root).read_bytes(), header)
+            self.assertFalse((root / "input.mb84.prj").exists())
 
 
 if __name__ == '__main__':

@@ -9,24 +9,29 @@ import subprocess
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import numpy as np
 import pandas as pd
 
 from _common.file_io import atomic_write_parquet, atomic_write_text
 from ncei.trackline.file_cells import AGGREGATION_VERSION
 
 from . import exclusions
-from .aggregation import aggregate_cruise
-from .decode import (ENVIRONMENT_EVIDENCE, ENVIRONMENT_RELATIVE, LEGACY_ENVIRONMENT_RELATIVE,
-                     MBSYSTEM_VERSION, GzipCorruptionError, decode)
-from .selection import BOUNDS, COUNTS, DEPTH_COUNTS, SELECTION_RULE, STAGE_COUNTS, depth_sign, grid_candidates
+from .aggregation import aggregate_cruise, aggregate_file
+from .decode import ENVIRONMENT_RELATIVE, GzipCorruptionError, decode, partial_xtf_listing
+from .quality import SPEED_FIELDS, QualityOptions, apply_edits, archive_esf, clean_source, navigation_speed, read_esf
+from .selection import BOUNDS, COUNTS, DEPTH_COUNTS, SELECTION_RULE, STAGE_COUNTS, depth_counts, depth_sign, grid_candidates
 from .source_summary import source_summary
 from .format_times import format_time_summary
 from .sources import LEDGER, ROOT, Source, discover
+from .sources import OUTPUT as LEGACY_OUTPUT
+from .versions import ROLES, Scan, Version, scan_groups, scan_version, select_versions
 
 FREE_BYTES_MIN = 300_000_000_000
 
@@ -59,8 +64,22 @@ def gzip_source_integrity(source: Source, ledger: Path) -> dict:
     }
 
 
-def process_file(source: Source, *, temp: Path, invalid_pings: dict, environment: Path, ledger: Path = LEDGER) -> dict:
+def scan_file(job: tuple[Source, bool], *, temp: Path, environment: Path) -> tuple[str, Scan | str]:
+    source, compare = job
+    try:
+        result = scan_version(source, temp=temp, environment=environment, compare_flags=compare)
+    except (ValueError, OSError, RuntimeError) as error:
+        result = "".join(traceback.format_exception(error))
+    return source.filekey, result
+
+
+def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], *,
+                 temp: Path, invalid_pings: dict, environment: Path, ledger: Path = LEDGER,
+                 options: QualityOptions = QualityOptions(),
+                 ) -> dict:
     started = time.monotonic()
+    source, role, replaced_idx, scan = job
+    key = source.filekey
     row = {
         "cruise": source.cruise, "filekey": source.filekey, "file_ordinal": source.file_ordinal,
         "relpath": str(source.relpath), "source_path": str(source.path), "mb_format": source.mb_format,
@@ -69,27 +88,80 @@ def process_file(source: Source, *, temp: Path, invalid_pings: dict, environment
         "status": "unsupported", "error_detail": "",
         "ping_time_start_us": None, "ping_time_end_us": None,
         "n_source_pings": 0, "n_invalid_navigation_pings": 0,
+        "version_role": role, "n_version_replaced_pings": 0, "n_version_adopted_pings": 0, "n_duplicate_pings": 0,
+        "archive_esf_path": None, "mbclean_applied": False,
+        "n_navigation_speed_rejected_pings": 0, "n_navigation_speed_pairs": 0, "n_invalid_navigation_pings_after_speed": 0,
+        "n_cells": 0, "file_cells_path": None,
+        "n_xtf_bathymetry_packets": None, "n_xtf_listed_navigation_pings": None,
+        "n_xtf_invalid_time_pings": None,
+        "n_partial_decoding_rejected_selected_beams": 0,
+        **dict.fromkeys((*SPEED_FIELDS, "navigation_speed_max_kmh")),
+        **(scan.metadata if isinstance(scan, Scan) else {}),
     }
     counts = {**dict.fromkeys(COUNTS, 0), **dict.fromkeys(BOUNDS),
               **{sign: dict.fromkeys(STAGE_COUNTS, 0) for sign in ("positive", "negative")}}
     if source.supported:
         try:
-            beams = decode(source, temp, environment)
+            beams = decode(source, temp, environment, retain_navigation=True)
+            navigation = beams.attrs.pop("navigation")
+            row.update(beams.attrs)
+            partial_xtf = partial_xtf_listing(row)
+            if isinstance(scan, str):
+                raise ValueError(f"version scan failed:\n{scan}")
+            if scan is not None and not np.array_equal(navigation.epoch_us.to_numpy(), scan.times[
+                navigation.ping_navigation_record_index.to_numpy()
+            ]):
+                raise ValueError("navigation differs between version scan and sounding decode")
+            replaced_ping = navigation.ping_navigation_record_index.isin(replaced_idx).to_numpy()
+            replaced = beams.ping_navigation_record_index.isin(replaced_idx).to_numpy()
+            row["n_version_replaced_pings"] = int(replaced_ping.sum())
+            if not partial_xtf:
+                row["n_version_adopted_pings"] = len(navigation) - row["n_version_replaced_pings"]
+            speed_rejected, speed_stats = navigation_speed(navigation, options.max_navigation_speed_kmh)
+            row.update(speed_stats)
+            row["n_invalid_navigation_pings_after_speed"] = row["n_invalid_navigation_pings"] + int(speed_rejected.sum())
+            rejected = beams.ping_navigation_record_index.isin(
+                navigation.ping_navigation_record_index.to_numpy()[speed_rejected]).to_numpy()
+            archive_good = clean_good = None
+            if row["n_version_adopted_pings"]:
+                good = beams.native_quality_state.eq("good").to_numpy()
+                archived = (archive_esf(source) if options.archive_esf and
+                            role not in {"edited", "processed_gsf", "processed_evidence"} else None)
+                if archived:
+                    archive_good = apply_edits(beams, navigation, good, read_esf(archived))
+                    row["archive_esf_path"] = str(archived)
+                if options.mbclean_args and role == "raw":
+                    cleaned = clean_source(source, temp, environment, options.mbclean_args, archived)
+                    clean_good = apply_edits(beams, navigation, good, cleaned)
+                    row["mbclean_applied"] = True
+            triples, counts = grid_candidates(beams, invalid_pings.get(key, set()), replaced=replaced,
+                                              archive_good=archive_good, clean_good=clean_good,
+                                              speed_rejected=rejected)
+            if not partial_xtf:
+                row["sign_depth_counts"] = depth_counts(beams.depth_raw.to_numpy()[~replaced])
         except GzipCorruptionError as error:
             row.update(gzip_source_integrity(source, ledger), error_detail="".join(traceback.format_exception(error)))
         except (ValueError, OSError, RuntimeError) as error:
             row.update(status="failed", error_detail="".join(traceback.format_exception(error)))
         else:
-            row.update(beams.attrs)
-            triples, counts = grid_candidates(beams, invalid_pings.get(source.filekey, set()))
-            if len(triples):
-                triples.to_parquet(temp / f"{source.filekey}.parquet", index=False, compression="zstd")
-            row["status"] = "ok"
+            if partial_xtf:
+                row["status"] = "decoded_partial"
+                row["error_detail"] = (
+                    f"mblist listed {row['n_xtf_listed_navigation_pings']} of "
+                    f"{row['n_xtf_bathymetry_packets']} XTF bathymetry packets; "
+                    f"{row['n_xtf_invalid_time_pings']} listings have negative source times"
+                )
+            else:
+                row["status"] = "ok"
+                if len(triples):
+                    triples.to_parquet(temp / f"{key}.parquet", index=False, compression="zstd")
     return {**row, **counts, "runtime_seconds": time.monotonic() - started}
 
 
 def process_cruise(cruise: str, sources: list[Source], output: Path,
-                   invalid_pings: dict, workers: int, data_root: Path = ROOT, ledger: Path = LEDGER) -> tuple[list[dict], dict]:
+                   invalid_pings: dict, workers: int, data_root: Path = ROOT, ledger: Path = LEDGER, *,
+                   environment: Path | None = None, options: QualityOptions = QualityOptions()
+                   ) -> tuple[list[dict], dict]:
     started = time.monotonic()
     temp = output / "_tmp" / cruise
     if temp.exists():
@@ -97,46 +169,81 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
     temp.mkdir(parents=True)
     cells = output / "cells_1min" / f"{cruise}.parquet"
     cells.unlink(missing_ok=True)
-    process = partial(process_file, temp=temp, invalid_pings=invalid_pings,
-                      environment=data_root / ENVIRONMENT_RELATIVE, ledger=ledger)
-    if workers == 1:
-        rows = list(map(process, sources))
-    else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            rows = list(pool.map(process, sources))
-    sign_name, sign = depth_sign({name: sum(row[name] for row in rows) for name in DEPTH_COUNTS})
+    file_cells = output / "file_cells_1min" / cruise
+    if file_cells.exists():
+        shutil.rmtree(file_cells)
+    environment = environment or data_root / ENVIRONMENT_RELATIVE
+    versions, groups = scan_groups(sources)
+    if not options.select_versions:
+        groups = []
+    jobs = [(source, source.filekey in compare) for members, compare in groups for source in members]
+    scan = partial(scan_file, temp=temp, environment=environment)
+    with ProcessPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool:
+        dispatch = pool.map if pool is not None else map
+        results = dict(dispatch(scan, jobs))
+        scans = {key: value for key, value in results.items() if isinstance(value, Scan)}
+        replaced = select_versions(groups, versions, scans,
+                                    interval_margin_us=round(options.version_interval_margin_seconds * 1e6))
+        process = partial(process_file, temp=temp, invalid_pings=invalid_pings, environment=environment,
+                          ledger=ledger, options=options)
+        empty = np.empty(0, dtype=np.int64)
+        file_jobs = [
+            (source, versions[source.filekey].role if source.supported else None, replaced.get(source.filekey, empty),
+             results.get(source.filekey))
+            for source in sources
+        ]
+        rows = list(dispatch(process, file_jobs))
+    sign_counts = [row.pop("sign_depth_counts", {}) for row in rows]
+    sign_name, sign = depth_sign({name: sum(row.get(name, 0) for row in sign_counts) for name in DEPTH_COUNTS})
     for row in rows:
         chosen = row.pop("positive" if sign == 1 else "negative")
         row.pop("negative" if sign == 1 else "positive")
+        if row["status"] == "decoded_partial":
+            row["n_partial_decoding_rejected_selected_beams"] = chosen["n_selected"]
+            chosen["n_selected"] = 0
         row.update(chosen)
-    counts = {name: sum(row[name] for row in rows) for name in COUNTS}
+    usable_totals = [row for row in rows if row["status"] != "decoded_partial"]
+    counts = {name: sum(row[name] for row in usable_totals) for name in COUNTS}
     bounds = {}
     for name in BOUNDS:
-        values = [row[name] for row in rows if row[name] is not None]
+        values = [row[name] for row in usable_totals if row[name] is not None]
         bounds[name] = (min if "_min" in name else max)(values) if values else None
     ok = [row for row in rows if row["status"] == "ok"]
+    n_partial = len(rows) - len(usable_totals)
     failed = sum(row["status"] in {"failed", "download_mismatch"} for row in rows)
     unsupported = sum(row["status"] == "unsupported" for row in rows)
-    formats = sorted({row["mb_format"] for row in ok})
+    formats = sorted({row["mb_format"] for row in ok if row["n_version_adopted_pings"]})
     directories = sorted({source.directory for source in sources})
     format_summary = format_time_summary(rows)
     summary = {
         **format_summary,
         **source_summary(cruise, formats, directories, counts, bounds, sign_name, data_root),
         **counts, "cruise": cruise, "sign_flip": sign, "mb_formats": formats,
-        "mbsystem_version": MBSYSTEM_VERSION,
-        "mbsystem_environment": str(data_root / ENVIRONMENT_RELATIVE),
+        "mbsystem_version": environment.name,
+        "mbsystem_environment": str(environment),
         "n_files": len(rows), "n_unsupported_files": unsupported, "n_failed_files": failed,
+        "n_partial_files": n_partial,
         "n_source_gzip_corrupt": sum(row["status"] == "source_gzip_corrupt" for row in rows),
         "n_download_mismatch": sum(row["status"] == "download_mismatch" for row in rows),
         "n_missing_sources": sum(source.bytes == 0 and not source.path.is_file() for source in sources), "raw_bytes": sum(row["raw_bytes"] for row in rows),
         "n_cells": 0, "cells_path": None,
-        "status": "failed" if failed else "completed" if ok else "no_usable_files",
+        "status": "failed" if failed else "completed" if ok else "decoded_partial" if n_partial else "no_usable_files",
+        "n_source_pings": sum(row["n_source_pings"] for row in usable_totals),
+        "n_duplicate_pings": sum(row["n_duplicate_pings"] for row in usable_totals),
+        "n_version_replaced_pings": sum(row["n_version_replaced_pings"] for row in usable_totals),
+        "n_navigation_speed_rejected_pings": sum(row["n_navigation_speed_rejected_pings"] for row in usable_totals),
+        **{f"n_adopted_pings_{role}": sum(row["n_version_adopted_pings"] for row in ok
+                                       if row["version_role"] == role) for role in ROLES},
     }
-    if summary["format_overlaps"] and not failed:
-        summary["status"] = "format_overlap"
     if ok and summary["status"] == "completed":
         shards = [temp / f"{row['filekey']}.parquet" for row in ok if row["n_selected"]]
+        if options.file_cells:
+            for row in ok:
+                if row["n_selected"]:
+                    key = row["filekey"]
+                    row["n_cells"] = aggregate_file(temp / f"{key}.parquet", file_cells, cruise, key,
+                                                    row["mb_format"], sign)
+                    row["file_cells_path"] = str((file_cells / f"{key}.parquet").relative_to(output))
         result = aggregate_cruise(shards, temp, cells, cruise, formats, sign, counts["n_selected"])
         if result["n_selected"] != counts["n_selected"]:
             raise ValueError(f"{cruise}: selected-file and aggregated beam counts disagree")
@@ -170,14 +277,6 @@ def publish_manifests(output: Path, cruises: list[str] | None = None) -> None:
         if path.exists():
             previous = pd.read_parquet(path)
             frame = pd.concat([previous[~previous.cruise.isin(replaced)], frame], ignore_index=True)
-        parameters = output / "run_parameters.json"
-        if name == "cruises" and parameters.is_file():
-            changes = json.loads(parameters.read_text()).get("mbsystem_changes", [])
-            if changes:
-                original = changes[0]
-                for column in ("mbsystem_version", "mbsystem_environment"):
-                    value = original[column.replace("mbsystem_", "previous_")]
-                    frame[column] = frame[column].fillna(value) if column in frame else value
         order = ["cruise", "file_ordinal"] if name == "files" and "file_ordinal" in frame else ["cruise"]
         if frame.empty and "cruise" not in frame:
             frame["cruise"] = pd.Series(dtype=str)
@@ -197,7 +296,10 @@ def publish_manifests(output: Path, cruises: list[str] | None = None) -> None:
 
 def prepare_run(output: Path, roots: list[Path], resume: bool,
                 exclusion_path: Path | None, default_exclusions: bool, ledger: Path = LEDGER,
-                data_root: Path = ROOT) -> dict:
+                data_root: Path = ROOT, *, environment: Path | None = None,
+                options: QualityOptions = QualityOptions()) -> dict:
+    if output.resolve().is_relative_to(LEGACY_OUTPUT.resolve()):
+        raise ValueError("the 20261112 product is read-only")
     parameters_path = output / "run_parameters.json"
     if parameters_path.exists() and not resume:
         raise FileExistsError(f"use --resume for {output}")
@@ -218,33 +320,19 @@ def prepare_run(output: Path, roots: list[Path], resume: bool,
         "selection_rule": SELECTION_RULE if exclusion_path else SELECTION_RULE.split(" & ~")[0],
         "exclusion_sha256": hashlib.sha256(exclusion_path.read_bytes()).hexdigest() if exclusion_path else None,
         "aggregation_version": AGGREGATION_VERSION,
+        "swath_quality": {**asdict(options), "mbclean_args": list(options.mbclean_args)},
     }
-    environment = {
-        "mbsystem_version": MBSYSTEM_VERSION,
-        "mbsystem_environment": str(data_root / ENVIRONMENT_RELATIVE),
-        "mbsystem_validation": {"outputs_compared": 18, "outputs_identical": 18,
-                               "evidence_path": str(data_root / ENVIRONMENT_EVIDENCE)},
-    }
+    environment = environment or data_root / ENVIRONMENT_RELATIVE
+    processing.update(mbsystem_version=environment.name, mbsystem_environment=str(environment))
     if parameters_path.exists():
         saved = json.loads(parameters_path.read_text())
         if any(saved.get(key) != value for key, value in processing.items()):
             raise ValueError("resume processing parameters differ from run_parameters.json")
-        if saved.get("mbsystem_version") != MBSYSTEM_VERSION:
-            if saved.get("mbsystem_version") != "5.8.3beta16":
-                raise ValueError("resume MB-System version is outside the verified environment transition")
-            saved.setdefault("mbsystem_changes", []).append({
-                "changed_at_utc": datetime.now(timezone.utc).isoformat(),
-                "previous_version": saved["mbsystem_version"],
-                "previous_environment": saved.get("mbsystem_environment", str(data_root / LEGACY_ENVIRONMENT_RELATIVE)),
-                **environment,
-            })
-        if any(saved.get(key) != value for key, value in environment.items()):
-            write_json(parameters_path, {**saved, **environment})
     else:
         sensitivity = output / exclusions.SENSITIVITY_TABLE
         exclusions.write_sensitivity(sensitivity, data_root / "ncei/derived/mb_round2")
         write_json(parameters_path, {
-            **processing, **environment, "mbsystem_changes": [], "ledger": str(ledger),
+            **processing, "ledger": str(ledger),
             "exclusion_path": str(exclusion_path) if exclusion_path else None,
             "sensitivity_path": str(sensitivity),
             "sensitivity_sha256": hashlib.sha256(sensitivity.read_bytes()).hexdigest(),
@@ -264,7 +352,8 @@ def record_invocation(output: Path, targets: list[str], ledger: Path, workers: i
 
 
 def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path, Path]]], invalid_pings: dict,
-        workers: int, resume: bool, data_root: Path = ROOT, *, rerun: bool = False, ledger: Path = LEDGER) -> int:
+        workers: int, resume: bool, data_root: Path = ROOT, *, rerun: bool = False, ledger: Path = LEDGER,
+        environment: Path | None = None, options: QualityOptions = QualityOptions()) -> int:
     failures = 0
     try:
         for cruise in targets:
@@ -281,7 +370,8 @@ def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path
             if rerun:
                 marker.unlink(missing_ok=True)
                 (output / "_checkpoints" / f"{cruise}.json").unlink(missing_ok=True)
-            rows, summary = process_cruise(cruise, inputs, output, invalid_pings, workers, data_root, ledger)
+            rows, summary = process_cruise(cruise, inputs, output, invalid_pings, workers, data_root, ledger,
+                                           environment=environment, options=options)
             checkpoint(output, rows, summary)
             failures += summary["status"] == "failed"
             print(f"{cruise}: {summary['status']}; {summary['n_rows']:,} beams; "

@@ -36,7 +36,8 @@ SCHEMA = pa.schema([
 ])
 
 
-def checked_frame(beams: pd.DataFrame, source: Source, offset: int) -> pd.DataFrame:
+def checked_frame(beams: pd.DataFrame, source: Source, offset: int,
+                  version: str = MBSYSTEM_VERSION) -> pd.DataFrame:
     n = len(beams)
     rows = np.arange(n, dtype=np.int64)
     mb_format = source.mb_format
@@ -45,7 +46,7 @@ def checked_frame(beams: pd.DataFrame, source: Source, offset: int) -> pd.DataFr
         time=beams.epoch_us.to_numpy(dtype="datetime64[us]").astype("datetime64[ns]"),
         lon_raw=beams.lon, lat_raw=beams.lat, gobs=np.nan, faa=np.nan, source_completeness=f"mb{mb_format}_only",
         instrument_class_pred="multibeam", standardization_version=(
-            f"ncei.swath.extract v3; mblist {MBSYSTEM_VERSION} -F{mb_format} U3/U0 join; exact source ping navigation; staging lineage"
+            f"ncei.swath.extract v3; mblist {version} -F{mb_format} U3/U0 join; exact source ping navigation; staging lineage"
         ), filekey=source.filekey, file_ordinal=source.file_ordinal, point_index_in_file=rows, staging_row=rows,
     )
 
@@ -92,7 +93,7 @@ def write_points(sources: list[Source], output: Path, file_ids: set[str], bounds
                 for key, count in depth_counts(beams.depth_raw.to_numpy()).items():
                     counts[key] += count
                 if source.filekey in chosen:
-                    frame = checked_frame(beams, source, offset)
+                    frame = checked_frame(beams, source, offset, environment.name)
                     if bounds:
                         west, south, east, north = bounds
                         frame = frame[frame.lon.between(west, east) & frame.lat.between(south, north)]

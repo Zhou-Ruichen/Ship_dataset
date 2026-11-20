@@ -30,10 +30,11 @@ def interval_intersection(left: list[tuple[int, int]], right: list[tuple[int, in
 
 
 def format_time_summary(rows: list[dict]) -> dict:
-    formats = sorted({row["mb_format"] for row in rows if row["status"] == "ok"})
+    usable = [row for row in rows if row["status"] == "ok"]
+    formats = sorted({row["mb_format"] for row in usable})
     counts, intervals = [], {}
     for fmt in formats:
-        group = [row for row in rows if row["status"] == "ok" and row["mb_format"] == fmt]
+        group = [row for row in usable if row["mb_format"] == fmt]
         union = interval_union([(row["ping_time_start_us"], row["ping_time_end_us"]) for row in group
                                 if row["ping_time_start_us"] is not None])
         intervals[fmt] = union

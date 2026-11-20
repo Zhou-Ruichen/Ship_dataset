@@ -132,10 +132,13 @@ class SwathFormatDecodeTest(unittest.TestCase):
                 frame.attrs.update(ping_time_start_us=1_000_000, ping_time_end_us=1_000_000,
                                    n_source_pings=1, n_invalid_navigation_pings=0)
 
-                def mock_decode(record, _temp, _environment):
+                def mock_decode(record, _temp, _environment, *, retain_navigation):
                     if record.filekey == "bad":
                         raise decode.GzipCorruptionError("invalid compressed data")
-                    return frame
+                    decoded = frame.copy()
+                    decoded.attrs["navigation"] = frame[["ping_navigation_record_index", "epoch_us", "ping_lon",
+                                                        "ping_lat", "valid_ping_navigation"]]
+                    return decoded
 
                 output = root / "output"
                 with patch.object(pipeline, "discover", return_value=[bad, good]), \
@@ -214,45 +217,26 @@ class SwathFormatDecodeTest(unittest.TestCase):
             self.assertTrue(calls[1]["resume"])
             self.assertEqual(calls[2]["rerun_cruises"], ["SECOND"])
 
-    def test_verified_mbsystem_transition_preserves_cruise_provenance(self):
+    def test_resume_requires_same_mbsystem_environment(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             output = root / "output"
             roots = [root / "raw"]
             with patch.object(exclusions, "write_sensitivity", side_effect=lambda path, _: path.write_bytes(b"fixture")):
                 output.mkdir()
-                pipeline.prepare_run(output, roots, False, None, False, data_root=root)
+                pipeline.prepare_run(output, roots, False, None, False, data_root=root, environment=root / "custom")
             parameters = output / "run_parameters.json"
             old = json.loads(parameters.read_text())
-            for key in ("mbsystem_environment", "mbsystem_validation", "mbsystem_changes"):
-                old.pop(key)
-            old["mbsystem_version"] = "5.8.3beta16"
-            parameters.write_text(json.dumps(old))
-            pd.DataFrame([{"cruise": "KEEP", "status": "completed"}]).to_parquet(output / "cruises.parquet", index=False)
-            (output / "_checkpoints").mkdir()
-            (output / "_checkpoints/OLD.json").write_text(
-                json.dumps({"cruise": {"cruise": "OLD", "status": "completed"}, "files": []}))
-
             with self.assertRaisesRegex(ValueError, "processing parameters differ"):
-                pipeline.prepare_run(output, [root / "changed"], True, None, False, data_root=root)
-            self.assertEqual(json.loads(parameters.read_text()), old)
-            for _ in range(2):
                 pipeline.prepare_run(output, roots, True, None, False, data_root=root)
-            saved = json.loads(parameters.read_text())
-            change, = saved["mbsystem_changes"]
-            self.assertEqual(change["previous_version"], "5.8.3beta16")
-            self.assertEqual(change["mbsystem_validation"], {
-                "outputs_compared": 18, "outputs_identical": 18, "evidence_path": str(root / decode.ENVIRONMENT_EVIDENCE),
-            })
-            self.assertEqual(saved["mbsystem_version"], decode.MBSYSTEM_VERSION)
+            self.assertEqual(json.loads(parameters.read_text()), old)
+            pipeline.prepare_run(output, roots, True, None, False, data_root=root, environment=root / "custom")
             with patch.object(pipeline, "FREE_BYTES_MIN", 0):
-                self.assertEqual(pipeline.run(output, ["NEW"], {"NEW": []}, {}, 1, True, data_root=root), 0)
+                self.assertEqual(pipeline.run(output, ["NEW"], {"NEW": []}, {}, 1, True, data_root=root,
+                                              environment=root / "custom"), 0)
             rows = pd.read_parquet(output / "cruises.parquet").set_index("cruise")
-            for cruise in ("KEEP", "OLD"):
-                self.assertEqual(rows.loc[cruise, "mbsystem_version"], "5.8.3beta16")
-                self.assertEqual(rows.loc[cruise, "mbsystem_environment"], str(root / decode.LEGACY_ENVIRONMENT_RELATIVE))
-            self.assertEqual(rows.loc["NEW", "mbsystem_version"], decode.MBSYSTEM_VERSION)
-            self.assertEqual(rows.loc["NEW", "mbsystem_environment"], str(root / decode.ENVIRONMENT_RELATIVE))
+            self.assertEqual(rows.loc["NEW", "mbsystem_version"], "custom")
+            self.assertEqual(rows.loc["NEW", "mbsystem_environment"], str(root / "custom"))
 
 
 if __name__ == "__main__":

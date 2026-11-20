@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -12,6 +13,7 @@ from _common.file_io import atomic_write_parquet
 
 from . import census, coverage, exclusions, pipeline, points, sources
 from .decode import ENVIRONMENT_RELATIVE
+from .quality import QualityOptions, mbclean_options
 
 
 def parser() -> argparse.ArgumentParser:
@@ -35,7 +37,18 @@ def parser() -> argparse.ArgumentParser:
                                help="Replace only these cruises in an existing run. Accept IDs or one list file.")
             command.add_argument("--resume", action="store_true")
             command.add_argument("--workers", type=int, default=1)
+            command.add_argument("--no-version-selection", action="store_true")
+            command.add_argument("--version-interval-margin-seconds", type=float, default=1,
+                                 help="Pad same-line version intervals at each endpoint (default: 1 s).")
+            command.add_argument("--no-archive-esf", action="store_true")
+            command.add_argument("--max-navigation-speed-kmh", type=float, default=40,
+                                 help="Reject ending ping above this adjacent-fix speed; 0 disables rejection.")
+            command.add_argument("--mbclean-arg", action="append", default=[],
+                                 help="Pass a cleaning option with its value, e.g. --mbclean-arg=-B0/200. Repeat to enable mbclean.")
+            command.add_argument("--no-file-cells", action="store_true")
         if name in {"run", "points"}:
+            command.add_argument("--mbsystem-environment", type=Path,
+                                 help="Environment root containing bin/gzip and build/mbsystem/src/utilities.")
             group = command.add_mutually_exclusive_group()
             group.add_argument("--exclude-pings", type=Path)
             group.add_argument("--no-exclusions", action="store_true", help="Omit the 19 reviewed pings for numerical comparison.")
@@ -53,13 +66,32 @@ def main(argv: list[str] | None = None) -> int:
     pa.set_cpu_count(1)
     pa.set_io_thread_count(1)
     data_root = args.data_root.resolve()
-    output = (args.output_root or data_root / "ncei/derived/swath_rebuild_20261112").resolve()
+    legacy = (data_root / sources.OUTPUT.relative_to(sources.ROOT)).resolve()
+    output = (args.output_root or legacy).resolve()
+    read_only = output.is_relative_to(legacy) or output.is_relative_to(sources.OUTPUT.resolve())
     if args.command == "coverage":
         return coverage.coverage_stats(output, args.strict_path or data_root /
                                        "ncei/derived/validation_cells_1min/strict_primary_multibeam_cells.parquet",
-                                       args.regions_yaml)
+                                       args.regions_yaml, write=not read_only)
+    if args.output_root is None or read_only:
+        ap.error(f"{args.command} requires --output-root outside the 20261112 product")
     if args.command == "run" and args.workers < 1:
         ap.error("--workers must be positive")
+    if args.command == "run":
+        if not math.isfinite(args.max_navigation_speed_kmh) or args.max_navigation_speed_kmh < 0:
+            ap.error("--max-navigation-speed-kmh requires a nonnegative finite value")
+        if not math.isfinite(args.version_interval_margin_seconds) or not 0 <= args.version_interval_margin_seconds <= 86_400:
+            ap.error("--version-interval-margin-seconds requires a value from 0 to 86400")
+        try:
+            mbclean_options(tuple(args.mbclean_arg))
+        except ValueError as error:
+            ap.error(str(error))
+        options = QualityOptions(
+            select_versions=not args.no_version_selection, archive_esf=not args.no_archive_esf,
+            max_navigation_speed_kmh=args.max_navigation_speed_kmh, mbclean_args=tuple(args.mbclean_arg),
+            file_cells=not args.no_file_cells,
+            version_interval_margin_seconds=args.version_interval_margin_seconds,
+        )
     roots = [root.resolve() for root in args.raw_root or [data_root / "ncei/raw_round2/platforms_tree", sources.RAW_ROOTS[1]]]
     ledger = (args.ledger or data_root / "ncei/manifests/round2_download_log.parquet").resolve()
     downloaded = sources.downloaded_cruises(ledger)
@@ -96,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         print(frame.groupby(["mb_format", "supported"], dropna=False)[["n_files", "raw_bytes"]].sum().to_string())
         return 0
     exclusion_path = args.exclude_pings.resolve() if args.exclude_pings else None
+    environment = (args.mbsystem_environment or data_root / ENVIRONMENT_RELATIVE).resolve()
     if args.command == "points":
         if exclusion_path is None and not args.no_exclusions:
             exclusion_path = output / exclusions.EXCLUSION_TABLE
@@ -103,11 +136,12 @@ def main(argv: list[str] | None = None) -> int:
                 exclusions.write_default(exclusion_path, data_root / "ncei/derived/processing_revision_20261025/swath")
         inputs = sources.discover(args.cruise, directories[args.cruise], data_root / "ncei/derived/mb_round2")
         path = output / "points_checked" / f"{args.cruise}.parquet"
-        points.write_points(inputs, path, set(args.files), args.bbox, exclusions.load(exclusion_path), data_root / ENVIRONMENT_RELATIVE)
+        points.write_points(inputs, path, set(args.files), args.bbox, exclusions.load(exclusion_path), environment)
         print(path)
         return 0
     invalid_pings = pipeline.prepare_run(output, roots, args.resume, exclusion_path,
-                                         not args.no_exclusions and exclusion_path is None, ledger, data_root)
+                                         not args.no_exclusions and exclusion_path is None, ledger, data_root,
+                                         environment=environment, options=options)
     pipeline.record_invocation(output, targets, ledger, args.workers, args.resume, rerun=rerun)
     return pipeline.run(output, targets, directories, invalid_pings, args.workers, args.resume, data_root,
-                        rerun=rerun, ledger=ledger)
+                        rerun=rerun, ledger=ledger, environment=environment, options=options)

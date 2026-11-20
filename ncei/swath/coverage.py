@@ -45,7 +45,7 @@ def nav_origin_mask(lon_deg: np.ndarray, lat_deg: np.ndarray) -> np.ndarray:
 
 
 def coverage_stats(out_root: Path = OUT_ROOT, strict_path: Path = STRICT_PATH,
-                   regions_yaml: Path = REGIONS_YAML) -> int:
+                   regions_yaml: Path = REGIONS_YAML, *, write: bool = True) -> int:
     new_frames = []
     for cells_path in sorted(out_root.glob("cells_1min/*.parquet")):
         df = pd.read_parquet(cells_path, columns=["cell_id", "lon_center", "lat_center", "track_id"])
@@ -102,11 +102,13 @@ def coverage_stats(out_root: Path = OUT_ROOT, strict_path: Path = STRICT_PATH,
 
     out = pd.DataFrame(rows)
     out_path = out_root / "coverage_vs_strict_primary.parquet"
-    atomic_write_parquet(out, out_path)
+    if write:
+        atomic_write_parquet(out, out_path)
 
     print("== per-cruise unique cells ==")
     print(per_track_counts.to_string())
     print("\n== coverage vs strict primary ==")
     print(out.to_string(index=False))
-    print(f"\nstats: {os.path.relpath(out_path, REPO_ROOT)}")
+    if write:
+        print(f"\nstats: {os.path.relpath(out_path, REPO_ROOT)}")
     return 0
