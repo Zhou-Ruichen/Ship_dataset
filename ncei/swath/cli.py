@@ -37,6 +37,8 @@ def parser() -> argparse.ArgumentParser:
                                help="Replace only these cruises in an existing run. Accept IDs or one list file.")
             command.add_argument("--resume", action="store_true")
             command.add_argument("--workers", type=int, default=1)
+            command.add_argument("--concurrent-cruises", type=int, default=1,
+                                 help="Cruises processed at once, each with --workers decoders (default: 1).")
             command.add_argument("--no-version-selection", action="store_true")
             command.add_argument("--version-interval-margin-seconds", type=float, default=1,
                                  help="Pad same-line version intervals at each endpoint (default: 1 s).")
@@ -80,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"{args.command} requires --output-root outside the 20261112 product")
     if args.command == "run" and args.workers < 1:
         ap.error("--workers must be positive")
+    if args.command == "run" and args.concurrent_cruises < 1:
+        ap.error("--concurrent-cruises must be positive")
     if args.command == "run":
         if not math.isfinite(args.max_navigation_speed_kmh) or args.max_navigation_speed_kmh < 0:
             ap.error("--max-navigation-speed-kmh requires a nonnegative finite value")
@@ -147,4 +151,5 @@ def main(argv: list[str] | None = None) -> int:
                                          environment=environment, options=options)
     pipeline.record_invocation(output, targets, ledger, args.workers, args.resume, rerun=rerun)
     return pipeline.run(output, targets, directories, invalid_pings, args.workers, args.resume, data_root,
-                        rerun=rerun, ledger=ledger, environment=environment, options=options)
+                        rerun=rerun, ledger=ledger, environment=environment, options=options,
+                        concurrent_cruises=args.concurrent_cruises)

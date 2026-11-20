@@ -87,6 +87,7 @@ def aggregate_cells(points: pd.DataFrame, cruise: str, formats: list[int]) -> pd
 
 
 def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_format: int, sign: int) -> int:
+    """Write one source file's 1-arcmin cells with the cells' first and last ping times."""
     points = pd.read_parquet(shard)
     points["depth_m_positive_down"] = points.pop("depth_raw") * sign
     points = points[points.depth_m_positive_down > 0]
@@ -100,25 +101,31 @@ def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_form
     return len(cells)
 
 
+def aggregate_partition(path: Path, destination: Path, cruise: str, formats: list[int]) -> tuple[int, int]:
+    """Aggregate one partition of complete cells and remove its point file."""
+    columns = ["lon", "lat", "depth_m_positive_down"]
+    points = pd.concat([batch.to_pandas() for batch in pq.ParquetFile(path).iter_batches(
+        batch_size=500_000, columns=columns)], ignore_index=True) if pq.ParquetFile(path).metadata.num_rows else (
+            pd.DataFrame(columns=columns))
+    result = aggregate_cells(points, cruise, formats)
+    atomic_write_parquet(result, destination)
+    path.unlink()
+    return len(result), int(result.n_points_pass.sum())
+
+
 def aggregate_cruise(shards: list[Path], work: Path, output: Path, cruise: str,
-                     formats: list[int], sign: int, n_selected: int) -> dict:
-    """Apply the canonical aggregation to disjoint groups of complete cells."""
+                     formats: list[int], sign: int, n_selected: int, *, dispatch=map) -> dict:
+    """Apply the canonical aggregation to disjoint groups of complete cells.
+
+    Partitions hold whole cells, so `dispatch` may aggregate them in parallel.
+    """
     n_parts = max(1, (n_selected + TARGET_PARTITION_ROWS - 1) // TARGET_PARTITION_ROWS)
     inputs = partition_inputs(shards, work, sign, n_parts)
-    cell_paths = []
-    n_cells = n_points = 0
-    for i, path in enumerate(inputs):
-        destination = output if len(inputs) == 1 else work / f"cells-{i}.parquet"
-        columns = ["lon", "lat", "depth_m_positive_down"]
-        points = pd.concat([batch.to_pandas() for batch in pq.ParquetFile(path).iter_batches(
-            batch_size=500_000, columns=columns)], ignore_index=True) if pq.ParquetFile(path).metadata.num_rows else (
-                pd.DataFrame(columns=columns))
-        result = aggregate_cells(points, cruise, formats)
-        atomic_write_parquet(result, destination)
-        path.unlink()
-        cell_paths.append(destination)
-        n_cells += len(result)
-        n_points += int(result.n_points_pass.sum())
+    cell_paths = [output if len(inputs) == 1 else work / f"cells-{i}.parquet" for i in range(len(inputs))]
+    totals = list(dispatch(aggregate_partition, inputs, cell_paths,
+                           [cruise] * len(inputs), [formats] * len(inputs)))
+    n_cells = sum(cells for cells, _ in totals)
+    n_points = sum(points for _, points in totals)
     if len(cell_paths) > 1:
         frames = [pd.read_parquet(path) for path in cell_paths]
         atomic_write_parquet(pd.concat(frames, ignore_index=True).sort_values("cell_id"), output)

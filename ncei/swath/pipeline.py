@@ -8,7 +8,8 @@ import shutil
 import subprocess
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -34,6 +35,10 @@ from .sources import OUTPUT as LEGACY_OUTPUT
 from .versions import ROLES, Scan, Version, scan_groups, scan_version, select_versions
 
 FREE_BYTES_MIN = 300_000_000_000
+
+
+# Worker pools start from a clean server process so that cruises can run in parallel threads.
+POOL_CONTEXT = multiprocessing.get_context("forkserver")
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -178,7 +183,12 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         groups = []
     jobs = [(source, source.filekey in compare) for members, compare in groups for source in members]
     scan = partial(scan_file, temp=temp, environment=environment)
-    with ProcessPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool:
+
+    def pool_context():
+        return (ProcessPoolExecutor(max_workers=workers, mp_context=POOL_CONTEXT)
+                if workers > 1 else nullcontext())
+
+    with pool_context() as pool:
         dispatch = pool.map if pool is not None else map
         results = dict(dispatch(scan, jobs))
         scans = {key: value for key, value in results.items() if isinstance(value, Scan)}
@@ -237,14 +247,19 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
     }
     if ok and summary["status"] == "completed":
         shards = [temp / f"{row['filekey']}.parquet" for row in ok if row["n_selected"]]
-        if options.file_cells:
-            for row in ok:
-                if row["n_selected"]:
-                    key = row["filekey"]
-                    row["n_cells"] = aggregate_file(temp / f"{key}.parquet", file_cells, cruise, key,
-                                                    row["mb_format"], sign)
+        with pool_context() as pool:
+            dispatch = pool.map if pool is not None else map
+            if options.file_cells:
+                selected = [row for row in ok if row["n_selected"]]
+                keys = [row["filekey"] for row in selected]
+                n_file_cells = dispatch(aggregate_file, [temp / f"{key}.parquet" for key in keys],
+                                        [file_cells] * len(keys), [cruise] * len(keys), keys,
+                                        [row["mb_format"] for row in selected], [sign] * len(keys))
+                for row, key, n in zip(selected, keys, n_file_cells):
+                    row["n_cells"] = n
                     row["file_cells_path"] = str((file_cells / f"{key}.parquet").relative_to(output))
-        result = aggregate_cruise(shards, temp, cells, cruise, formats, sign, counts["n_selected"])
+            result = aggregate_cruise(shards, temp, cells, cruise, formats, sign, counts["n_selected"],
+                                      dispatch=dispatch)
         if result["n_selected"] != counts["n_selected"]:
             raise ValueError(f"{cruise}: selected-file and aggregated beam counts disagree")
         summary.update(n_cells=result["n_cells"], cells_path=str(cells.relative_to(output)))
@@ -353,30 +368,43 @@ def record_invocation(output: Path, targets: list[str], ledger: Path, workers: i
 
 def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path, Path]]], invalid_pings: dict,
         workers: int, resume: bool, data_root: Path = ROOT, *, rerun: bool = False, ledger: Path = LEDGER,
-        environment: Path | None = None, options: QualityOptions = QualityOptions()) -> int:
+        environment: Path | None = None, options: QualityOptions = QualityOptions(),
+        concurrent_cruises: int = 1) -> int:
+    """Process cruises in list order; up to `concurrent_cruises` run at once, each with its own pool."""
     failures = 0
+
+    def one(cruise: str) -> dict:
+        inputs = discover(cruise, directories[cruise], data_root / "ncei/derived/mb_round2")
+        if rerun:
+            (output / "_completed" / cruise).unlink(missing_ok=True)
+            (output / "_checkpoints" / f"{cruise}.json").unlink(missing_ok=True)
+        rows, summary = process_cruise(cruise, inputs, output, invalid_pings, workers, data_root, ledger,
+                                       environment=environment, options=options)
+        checkpoint(output, rows, summary)
+        print(f"{cruise}: {summary['status']}; {summary['n_rows']:,} beams; "
+              f"{summary['n_selected']:,} selected; {summary['n_cells']:,} cells; "
+              f"{summary['runtime_seconds']:.2f} s", flush=True)
+        return summary
+
     try:
-        for cruise in targets:
-            marker = output / "_completed" / cruise
-            if resume and not rerun and marker.is_file():
-                remaining = output / "_tmp" / cruise
-                if remaining.exists():
-                    shutil.rmtree(remaining)
-                continue
-            if shutil.disk_usage(data_root).free < FREE_BYTES_MIN:
-                print(f"Stopped before {cruise}: data2 has less than 300 GB free", flush=True)
-                break
-            inputs = discover(cruise, directories[cruise], data_root / "ncei/derived/mb_round2")
-            if rerun:
-                marker.unlink(missing_ok=True)
-                (output / "_checkpoints" / f"{cruise}.json").unlink(missing_ok=True)
-            rows, summary = process_cruise(cruise, inputs, output, invalid_pings, workers, data_root, ledger,
-                                           environment=environment, options=options)
-            checkpoint(output, rows, summary)
-            failures += summary["status"] == "failed"
-            print(f"{cruise}: {summary['status']}; {summary['n_rows']:,} beams; "
-                  f"{summary['n_selected']:,} selected; {summary['n_cells']:,} cells; "
-                  f"{summary['runtime_seconds']:.2f} s", flush=True)
+        with ThreadPoolExecutor(max_workers=concurrent_cruises) as executor:
+            running = set()
+            for cruise in targets:
+                marker = output / "_completed" / cruise
+                if resume and not rerun and marker.is_file():
+                    remaining = output / "_tmp" / cruise
+                    if remaining.exists():
+                        shutil.rmtree(remaining)
+                    continue
+                while len(running) >= concurrent_cruises:
+                    done, running = wait(running, return_when=FIRST_COMPLETED)
+                    failures += sum(future.result()["status"] == "failed" for future in done)
+                if shutil.disk_usage(data_root).free < FREE_BYTES_MIN:
+                    print(f"Stopped before {cruise}: data2 has less than 300 GB free", flush=True)
+                    break
+                running.add(executor.submit(one, cruise))
+            for future in running:
+                failures += future.result()["status"] == "failed"
     finally:
         publish_manifests(output, targets if rerun else None)
     return int(failures > 0)

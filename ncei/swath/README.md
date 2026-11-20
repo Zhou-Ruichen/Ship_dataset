@@ -19,7 +19,10 @@ python -m ncei.swath coverage --output-root ncei/derived/swath_rebuild_check/exa
 Omit `--cruises` to process every platform-tree cruise with `status=ok` in
 `ncei/manifests/round2_download_log.parquet`. Explicit cruise IDs retain their
 supplied order; otherwise RR0913 is processed first when present. `--workers` controls concurrent source-file decoders within a
-cruise, with a positive worker count. A batch stops before its next cruise when data2 has less
+cruise, with a positive worker count. `--concurrent-cruises N` (default 1) processes up to N cruises at
+once, each with its own pool of `--workers` processes; per-file cells and cell
+partitions of large cruises are also aggregated in the pool. Outputs do not
+depend on either setting (RR0913 and 2003_Amundsen identical at 1×32 and 2×16). A batch stops before its next cruise when data2 has less
 than 300 GB free.
 
 The default raw roots are `ncei/raw_round2/platforms_tree` and
