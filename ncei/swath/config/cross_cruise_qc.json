@@ -1,0 +1,26 @@
+{
+  "min_other_groups": 2,
+  "max_rounds": 3,
+  "tvu": {
+    "a_m": 1.0,
+    "b": 0.023,
+    "difference_multiplier": 2.8284271247461903,
+    "min_overlap": 20,
+    "review_fraction": 0.05,
+    "exclude_fraction": 0.50,
+    "min_segment_cells": 3,
+    "max_ping_gap_seconds": 120
+  },
+  "jamstec": {
+    "min_overlap": 50,
+    "review_abs_median_m": 50.0,
+    "exclude_abs_median_m": 500.0,
+    "high_variance_rmse_m": 500.0
+  },
+  "tiers": {
+    "a": [["n_cruises", ">=", 2], ["n_file_cells", ">=", 2], ["iqr_depth_between_file_cells_m", "<=", 50], ["n_points_total", ">=", 100]],
+    "b": [["n_points_total", ">=", 50], ["range_depth_file_cell_m", "<=", 500]],
+    "weights": {"A_tier": 1.0, "B_tier": 0.7, "C_tier": 0.4}
+  },
+  "shallow_depth_m": 200.0
+}

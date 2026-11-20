@@ -1,0 +1,213 @@
+"""Read swath cell products and write file-balanced quality-controlled grids."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+
+from _common.cell_merge import merge_cells
+from _common.cell_tiers import classify_tiers
+from _common.cells import cell_centers, cell_id_from_bins, decode_cell_key, encode_cell_key
+from _common.file_io import atomic_write_parquet
+
+from .aggregation import PING_TIME_COLUMNS
+
+DATUM_FIELDS = {
+    "has_unknown_tidal_datum": "unknown",
+    "has_missing_tidal_datum": "missing_tidal_datum",
+    "has_missing_processing_metadata": "missing_processing_metadata",
+}
+JAMSTEC_REFERENCE = Path(
+    "jamstec/multibeam/derived/validation_cells_1min/primary_ship_validation_cells_1min.parquet"
+)
+
+
+def cell_keys(frame: pd.DataFrame) -> np.ndarray:
+    return encode_cell_key(frame.lon_bin.to_numpy(), frame.lat_bin.to_numpy()).astype("int32")
+
+
+def read_jamstec(path: Path) -> pd.DataFrame:
+    frame = pd.read_parquet(path, columns=["lon_bin", "lat_bin", "ship_depth_m"])
+    if not (np.isfinite(frame.ship_depth_m) & frame.ship_depth_m.gt(0)).all():
+        raise ValueError(f"Expected finite positive-down ship depths in {path}")
+    return pd.DataFrame({"cell": cell_keys(frame), "jamstec_reference_m": frame.ship_depth_m})
+
+
+def read_swath(root: Path, *, file_cells: bool) -> tuple[pd.DataFrame, pd.DataFrame, pd.Index]:
+    directory = root / ("file_cells_1min" if file_cells else "cells_1min")
+    cruise_sources = sorted(directory.iterdir())
+    cruise_names, units, cruises = [], [], []
+    required = ["lon_bin", "lat_bin", "median_depth_m", "n_points_pass"]
+    for source in cruise_sources:
+        if file_cells:
+            if not source.is_dir():
+                continue
+            paths = sorted(source.glob("*.parquet"))
+        elif source.suffix == ".parquet" and source.is_file():
+            paths = [source]
+        else:
+            continue
+        parts = []
+        cruise = len(cruise_names)
+        for path in paths:
+            with pq.ParquetFile(path) as parquet:
+                if not parquet.metadata.num_rows:
+                    continue
+                time_cols = PING_TIME_COLUMNS if file_cells and set(PING_TIME_COLUMNS) <= set(parquet.schema.names) else []
+                frame = parquet.read(columns=[*required, *time_cols]).to_pandas()
+            keys = cell_keys(frame)
+            physical = np.isfinite(frame.median_depth_m) & frame.median_depth_m.gt(0) & frame.n_points_pass.gt(0)
+            bins = frame.lon_bin.between(0, 21_599) & frame.lat_bin.between(0, 10_800)
+            if not (physical & bins).all():
+                raise ValueError(f"Invalid 1-arcmin bins, positive-down depths or sounding counts in {path}")
+            if pd.Index(keys).has_duplicates:
+                raise ValueError(f"Duplicate cells in {path}")
+            unit = len(units)
+            product = pd.DataFrame({
+                "unit": np.int32(unit), "cruise": np.int32(cruise), "cell": keys,
+                "depth_m": frame.median_depth_m, "n_points": frame.n_points_pass.astype("int64"),
+            })
+            if time_cols:
+                product[time_cols] = frame[time_cols].astype("Int64")
+                if product[time_cols[0]].gt(product[time_cols[1]]).any():
+                    raise ValueError(f"Reversed ping interval in {path}")
+            units.append((source.stem if not file_cells else source.name, path.stem, str(path.relative_to(root))))
+            parts.append(product)
+        if parts:
+            cruises.append(pd.concat(parts, ignore_index=True))
+            cruise_names.append(source.name if file_cells else source.stem)
+    if not cruises:
+        raise ValueError(f"No nonempty cell products in {directory}")
+    metadata = pd.DataFrame(units, columns=["cruise_id", "unit_id", "source_cell_path"])
+    metadata.index.name = "unit"
+    return pd.concat(cruises, ignore_index=True), metadata, pd.Index(cruise_names)
+
+
+def tidal_datum(fields) -> tuple[str | None, str]:
+    params = dict(str(item).upper().partition("=")[::2] for item in fields) if fields is not None else {}
+    params = {key.strip(): value.strip() for key, value in params.items() if key.strip() and value.strip()}
+    datum = params.get("TIDAL_DATUM")
+    status = ("missing_processing_metadata" if not params else "missing_tidal_datum" if datum is None else
+              "unknown" if datum == "UNKNOWN" else "documented")
+    return datum, status
+
+
+def add_source_metadata(root: Path, units: pd.DataFrame, *, file_cells: bool) -> pd.DataFrame:
+    manifest = root / "files.parquet"
+    if not manifest.exists():
+        return units.assign(tidal_datum=None, **{key: key == "has_missing_processing_metadata" for key in DATUM_FIELDS})
+    schema = set(pq.read_schema(manifest).names)
+    parameter_col = "gsf_processing_parameters"
+    optional = [name for name in (parameter_col, *PING_TIME_COLUMNS) if name in schema]
+    if not file_cells and parameter_col not in schema:
+        return units.assign(tidal_datum=None, **{key: key == "has_missing_processing_metadata" for key in DATUM_FIELDS})
+    columns = ["cruise", "filekey", *optional]
+    filters = None
+    if not file_cells:
+        filters = [("n_selected", ">", 0)] if "n_selected" in schema else None
+    fields = pd.read_parquet(manifest, columns=columns, filters=filters)
+    fields[["tidal_datum", "datum_status"]] = (
+        list(map(tidal_datum, fields[parameter_col].where(fields[parameter_col].notna(), None))) if parameter_col in fields
+        else [(None, "missing_processing_metadata")] * len(fields)
+    ) if len(fields) else pd.DataFrame(index=fields.index, columns=["tidal_datum", "datum_status"])
+    for column, status in DATUM_FIELDS.items():
+        fields[column] = fields.datum_status.eq(status)
+    if file_cells:
+        names = {column: f"file_{column}" for column in PING_TIME_COLUMNS}
+        fields = fields.rename(columns={"cruise": "cruise_id", "filekey": "unit_id", **names})
+        time_columns = [name for name in names.values() if name in fields]
+        fields[time_columns] = fields[time_columns].astype("Int64")
+        result = units.join(fields.set_index(["cruise_id", "unit_id"])[["tidal_datum", *DATUM_FIELDS, *time_columns]],
+                            on=["cruise_id", "unit_id"], validate="one_to_one")
+    else:
+        grouped = fields.groupby("cruise", sort=False)
+        details = grouped[list(DATUM_FIELDS)].any()
+        details["tidal_datum"] = grouped.tidal_datum.agg(
+            lambda values: ";".join(sorted(set(values.dropna()))) or None
+        )
+        result = units.join(details, on="cruise_id", validate="one_to_one")
+    for column in DATUM_FIELDS:
+        result[column] = result[column].eq(True) | (
+            result[column].isna() & (column == "has_missing_processing_metadata")
+        )
+    return result
+
+
+def name_units(frame: pd.DataFrame, units: pd.DataFrame, *, cell_id: bool = False) -> pd.DataFrame:
+    result = frame.drop(columns=["cruise", "unit"]).copy()
+    for column in ("cruise_id", "unit_id"):
+        result.insert(0, column, units[column].to_numpy()[frame.unit])
+    if cell_id:
+        longitude, latitude = decode_cell_key(result.pop("cell").to_numpy())
+        result.insert(2, "cell_id", cell_id_from_bins(pd.Series(latitude), pd.Series(longitude)).to_numpy())
+    return result
+
+
+def grid_statistics(cells: pd.DataFrame, group_cols: list[str], *, file_cells: bool) -> pd.DataFrame:
+    if len(group_cols) > 1 and not file_cells:
+        return cells[group_cols + ["depth_m", "n_points", *DATUM_FIELDS]].rename(
+            columns={"depth_m": "median_depth_m", "n_points": "n_points_total"}
+        ).assign(n_cruises=1)
+    if cells.empty:
+        spread = (["n_file_cells", "iqr_depth_between_file_cells_m", "range_depth_file_cell_m"] if file_cells else
+                  ["iqr_depth_between_cruise_cells_m", "range_depth_cruise_cell_m"])
+        return cells[group_cols + ["depth_m", "n_points", *DATUM_FIELDS]].rename(
+            columns={"depth_m": "median_depth_m", "n_points": "n_points_total"}
+        ).assign(n_cruises=0, **dict.fromkeys(spread, np.nan))
+    result = merge_cells(
+        cells, value_col="depth_m", row_count="n_contributions", id_cols={"n_cruises": "cruise"},
+        group_cols=group_cols, sort=False,
+        extra_aggs={
+            "n_points_total": ("n_points", "sum"),
+            "min_m": ("depth_m", "min"), "max_m": ("depth_m", "max"),
+            **{column: (column, "any") for column in DATUM_FIELDS},
+        },
+    ).rename(columns={"median": "median_depth_m"})
+    if file_cells:
+        result["n_file_cells"] = result.n_contributions
+        result["iqr_depth_between_file_cells_m"] = result.q75 - result.q25
+        result["range_depth_file_cell_m"] = result.max_m - result.min_m
+    else:
+        result["iqr_depth_between_cruise_cells_m"] = result.q75 - result.q25
+        result["range_depth_cruise_cell_m"] = result.max_m - result.min_m
+    return result.drop(columns=["n_contributions", "mean", "std", "q25", "q75", "min_m", "max_m"])
+
+
+def grid_attributes(frame: pd.DataFrame, config: dict, *, file_cells: bool) -> pd.DataFrame:
+    longitude, latitude = decode_cell_key(frame.pop("cell").to_numpy())
+    lon_center, lat_center = cell_centers(longitude, latitude, cells_per_degree=60)
+    frame.insert(0, "lat_center", lat_center)
+    frame.insert(0, "lon_center", lon_center)
+    frame.insert(0, "lat_bin", latitude)
+    frame.insert(0, "lon_bin", longitude)
+    frame.insert(0, "cell_id", cell_id_from_bins(pd.Series(latitude), pd.Series(longitude)).to_numpy())
+    frame["is_shallow"] = frame.median_depth_m.le(config["shallow_depth_m"])
+    frame["vertical_datum_unharmonized"] = frame.is_shallow | frame[list(DATUM_FIELDS)].any(axis=1)
+    if not file_cells:
+        frame["n_file_cells"] = pd.Series(pd.NA, index=frame.index, dtype="Int64")
+        frame["iqr_depth_between_file_cells_m"] = np.nan
+        frame["range_depth_file_cell_m"] = np.nan
+    frame["tier_file_evidence_available"] = file_cells
+    tier = config["tiers"]
+    return frame.join(classify_tiers(frame, a=tier["a"], b=tier["b"], weights=tier["weights"]))
+
+
+def write_grids(cells: pd.DataFrame, units: pd.DataFrame, cruise_names: pd.Index, output: Path, config: dict,
+                *, file_cells: bool) -> tuple[int, int]:
+    retained = cells[["unit", "cruise", "cell", "depth_m", "n_points"]].copy()
+    for column in DATUM_FIELDS:
+        retained[column] = units[column].to_numpy()[retained.unit]
+    cruise = grid_statistics(retained, ["cruise", "cell"], file_cells=file_cells)
+    for code, group in cruise.groupby("cruise", sort=False):
+        grid = grid_attributes(group.drop(columns="cruise").reset_index(drop=True), config, file_cells=file_cells)
+        atomic_write_parquet(grid.sort_values("cell_id"), output / "cells_1min" / f"{cruise_names[code]}.parquet")
+    combined = grid_statistics(retained, ["cell"], file_cells=file_cells)
+    if file_cells:
+        cruise_median = cruise.groupby("cell", sort=False).median_depth_m.median()
+        combined["median_depth_m"] = combined.cell.map(cruise_median)
+    grid = grid_attributes(combined, config, file_cells=file_cells)
+    atomic_write_parquet(grid, output / "combined_cells_1min.parquet")
+    return len(cruise), len(grid)

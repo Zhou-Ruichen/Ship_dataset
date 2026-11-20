@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from _common.file_io import atomic_write_parquet
+from _common.cells import compute_bins
 from ncei.trackline.file_cells import _encode_cell_key, aggregate_points, attach_constant_cols
 
 TARGET_PARTITION_ROWS = 40_000_000
@@ -19,6 +20,7 @@ AGG_SCHEMA = pa.schema([
     ("point_check_pass_basic", pa.bool_()),
 ])
 QUARTILE_COLUMNS = ["q25_depth_m", "q75_depth_m"]
+PING_TIME_COLUMNS = ["ping_time_start_us", "ping_time_end_us"]
 
 
 def source_labels(formats: list[int]) -> tuple[str, str]:
@@ -34,7 +36,8 @@ def partition_inputs(shards: list[Path], work: Path, sign: int, n_parts: int) ->
     writers = {}
     with ExitStack() as stack:
         for shard in shards:
-            for batch in pq.ParquetFile(shard).iter_batches(batch_size=500_000):
+            for batch in pq.ParquetFile(shard).iter_batches(batch_size=500_000,
+                                                          columns=["lon", "lat", "depth_raw"]):
                 frame = batch.to_pandas()
                 depth = frame.depth_raw.to_numpy() * sign
                 keep = depth > 0
@@ -88,6 +91,11 @@ def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_form
     points["depth_m_positive_down"] = points.pop("depth_raw") * sign
     points = points[points.depth_m_positive_down > 0]
     cells = aggregate_cells(points, cruise, [mb_format]).assign(filekey=filekey)
+    lon_bin, lat_bin = compute_bins(points.lon.to_numpy(), points.lat.to_numpy(), cells_per_degree=60.0)
+    times = points.epoch_us.groupby(_encode_cell_key(lon_bin, lat_bin), sort=False).agg(["min", "max"])
+    times = times.reindex(_encode_cell_key(cells.lon_bin.to_numpy(dtype=np.int64),
+                                         cells.lat_bin.to_numpy(dtype=np.int64)))
+    cells[PING_TIME_COLUMNS] = times.to_numpy()
     atomic_write_parquet(cells, output / f"{filekey}.parquet")
     return len(cells)
 

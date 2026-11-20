@@ -77,7 +77,8 @@ def limits(values: np.ndarray) -> tuple[float | None, float | None]:
 
 def grid_candidates(beams: pd.DataFrame, identities: set[tuple[int, int, int]], *,
                     replaced: np.ndarray | bool = False, archive_good: np.ndarray | None = None,
-                    clean_good: np.ndarray | None = None, speed_rejected: np.ndarray | bool = False
+                    clean_good: np.ndarray | None = None, speed_rejected: np.ndarray | bool = False,
+                    include_ping_time: bool = False,
                     ) -> tuple[pd.DataFrame, dict]:
     """Keep candidate triples of either depth sign until the cruise sign is known."""
     lon, lat, depth = (beams[name].to_numpy() for name in ("lon", "lat", "depth_raw"))
@@ -113,4 +114,5 @@ def grid_candidates(beams: pd.DataFrame, identities: set[tuple[int, int, int]], 
         counts[name] = {key: int(mask.sum()) for key, mask in zip(STAGE_COUNTS, stages)}
     candidate = (basic_checks(lon, lat, np.abs(depth))["point_check_pass_basic"] & clean_good & nav_valid & ~excluded
                  & ~np.asarray(replaced) & ~np.asarray(speed_rejected))
-    return beams.loc[candidate, ["lon", "lat", "depth_raw"]], counts
+    columns = ["lon", "lat", "depth_raw", "epoch_us"] if include_ping_time else ["lon", "lat", "depth_raw"]
+    return beams.loc[candidate, columns], counts

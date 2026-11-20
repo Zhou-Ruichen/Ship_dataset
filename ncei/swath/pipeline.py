@@ -136,7 +136,7 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], 
                     row["mbclean_applied"] = True
             triples, counts = grid_candidates(beams, invalid_pings.get(key, set()), replaced=replaced,
                                               archive_good=archive_good, clean_good=clean_good,
-                                              speed_rejected=rejected)
+                                              speed_rejected=rejected, include_ping_time=options.file_cells and not partial_xtf)
             if not partial_xtf:
                 row["sign_depth_counts"] = depth_counts(beams.depth_raw.to_numpy()[~replaced])
         except GzipCorruptionError as error:

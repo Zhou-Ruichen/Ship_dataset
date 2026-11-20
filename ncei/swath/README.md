@@ -187,7 +187,7 @@ directory, with a copy of the enabled archived ESF when present. The final
 ESF is applied to the native flags. No input-directory files are created.
 
 Temporary parquet shards retain candidate longitude, latitude, and raw depth
-for both possible depth signs. Once all files complete, use the depths from
+for both possible depth signs, and UTC ping time if writing file cells. Once all files complete, use the depths from
 adopted pings to determine the cruise depth sign. Both products use
 `ncei.trackline.file_cells.aggregate_points` for the original 23 columns
 and add linearly interpolated `q25_depth_m` and `q75_depth_m`. Large cruises
@@ -215,7 +215,7 @@ The original gzip error remains in `error_detail`. Cruise summaries record
 | Path below the output root | Contents |
 | --- | --- |
 | `cells_1min/<cruise>.parquet` | Cruise cells: original 23 columns plus q25 and q75 |
-| `file_cells_1min/<cruise>/<filekey>.parquet` | Cells for each file with selected soundings, including both quartiles and `filekey` |
+| `file_cells_1min/<cruise>/<filekey>.parquet` | Cells for each file with selected soundings, including both quartiles, `filekey`, and `ping_time_start_us` / `ping_time_end_us` (UTC microseconds of the first and last contributing pings) |
 | `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, version and speed diagnostics, ping-time bounds in UTC integer microseconds |
 | `cruises.parquet` | Cruise status, counts, format intervals and overlaps, MB-System version and environment path, elapsed seconds, the former stage-36 source fields |
 | `download_mismatches.parquet` | Files needing redownload, with source URLs, expected and observed sizes and SHA-256 |
@@ -259,6 +259,67 @@ and takes the place of `--cruises`. Before rebuilding each named cruise it
 removes that cruise's completion marker, old checkpoint and L2; other cruise
 products and checkpoints are retained. Use the same input roots, exclusions,
 and aggregation parameters as the original run.
+
+## Cross-cruise quality control
+
+Run on a completed swath rebuild with file cells. Select the rule to apply;
+each run evaluates both rules on the same evidence at each round.
+
+```bash
+python -m ncei.swath qc --input-root path/to/swath_run \
+  --qc-output-root path/to/swath_qc --unit file --rule tvu
+```
+
+The residual is the unit's positive-down median depth minus the reference
+depth in the same 1′ cell. For each other NCEI cruise, take the equally
+weighted median of its contributing file cells. The leave-one-cruise-out
+reference is the median of those cruise values, requiring two other cruises
+by default. No files from the target cruise contribute to its reference.
+The JAMSTEC primary ship validation grid (`ship_depth_m`) is evaluated
+separately. No global bathymetry model is read.
+
+- `tvu` uses IHO S-44 Order 2 TVU at the reference depth. Flag a cell when
+  `|r| > 2√2 × TVU`; a unit with at least 20 comparable cells and at least
+  50% flagged is excluded. With at least 20 comparable cells, a median bias
+  greater than TVU at the median reference depth triggers review. Review also
+  covers clustered disagreement at 5% to below 50%, and bias against at least
+  20 JAMSTEC cells when NCEI support is below 20. JAMSTEC evidence alone
+  does not exclude cells or units.
+- `jamstec` applies the JAMSTEC fixed thresholds to the NCEI leave-one-cruise-out
+  evidence: at least 50 comparable cells for exclusion at `|median| ≥ 500 m`
+  or review at `50 ≤ |median| < 500 m`. It marks high variance for
+  `|median| < 50 m` with `RMSE ≥ 500 m`; it has no cell-level exclusion rule.
+- Review retains the unit. A new whole-unit exclusion removes that unit from
+  the next round's references. Stop when no additional units are excluded or
+  the round limit is reached. For TVU, remove inconsistent cells of retained
+  units using the last decision round. The final residual comparison is a
+  new calculation on retained cells and does not trigger more exclusions.
+
+`config/cross_cruise_qc.json` sets both policies and the tier definitions.
+Use `--config`, `--min-other-groups`, or `--max-rounds` for a separate
+comparison. In files with cell ping times, order cells by first ping; an
+unflagged or unsupported cell, or a gap greater than 120 s, ends a segment.
+Cruise products and file products without cell times use eight-connected
+inconsistent cells as a spatial approximation. A segment of at least three
+cells qualifies as clustered with the default configuration.
+
+For an existing run without file cells, use `--unit cruise` for a preliminary
+comparison. The cruise medians are used as stored. File counts and spreads
+are unavailable, so the A and B requirements cannot be established; the
+output assigns C and sets `tier_file_evidence_available=False`.
+
+| Path below `--qc-output-root` | Contents |
+| --- | --- |
+| `evidence/round_*.parquet` | Unit cells with a JAMSTEC match or at least one other NCEI cruise; unsupported residuals are null |
+| `segments/round_*.parquet` | Inconsistent NCEI segments, ordering basis, grid bounds and cell ping bounds when available |
+| `actions_by_round.parquet`, `unit_actions.parquet`, `rounds.parquet` | Both decisions with the measured predicates; final dispositions and retained counts; per-round counts |
+| `removed_cells.parquet` | Excluded unit cells and cells individually removed by TVU |
+| `cells_1min/<cruise>.parquet`, `combined_cells_1min.parquet` | Retained file medians merged equally per cruise and then equally across cruises; file-based coverage/spread, tiers and vertical datum flags |
+| `residual_summary.parquet`, `run_parameters.json` | Before and after residual distributions, including a same-cell comparison; input paths, configuration and hash, code commit, and termination reason |
+
+Grids flag depths ≤200 m and contributions with `TIDAL_DATUM=UNKNOWN` or
+missing datum/processing metadata as having unharmonized vertical datum.
+Gridding applies no vertical datum conversion.
 
 ## Recreate checked soundings on demand
 

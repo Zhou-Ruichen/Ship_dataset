@@ -11,7 +11,7 @@ import pyarrow as pa
 
 from _common.file_io import atomic_write_parquet
 
-from . import census, coverage, exclusions, pipeline, points, sources
+from . import census, coverage, exclusions, pipeline, points, qc, sources
 from .decode import ENVIRONMENT_RELATIVE
 from .quality import QualityOptions, mbclean_options
 
@@ -57,6 +57,7 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--data-root", type=Path, default=sources.ROOT)
     command.add_argument("--strict-path", type=Path)
     command.add_argument("--regions-yaml", type=Path, default=coverage.REGIONS_YAML)
+    qc.add_arguments(commands.add_parser("qc", help="Cross-cruise quality control of gridded swath depths."))
     return main
 
 
@@ -65,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     pa.set_cpu_count(1)
     pa.set_io_thread_count(1)
+    if args.command == "qc":
+        return qc.run(args)
     data_root = args.data_root.resolve()
     legacy = (data_root / sources.OUTPUT.relative_to(sources.ROOT)).resolve()
     output = (args.output_root or legacy).resolve()
