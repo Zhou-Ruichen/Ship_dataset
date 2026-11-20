@@ -297,8 +297,10 @@ separately. No global bathymetry model is read.
 
 `config/cross_cruise_qc.json` sets both policies and the tier definitions.
 Use `--config`, `--min-other-groups`, or `--max-rounds` for a separate
-comparison. `tvu.use_cell_iqr` defaults to `false` for the TVU-only rule.
-Set it to `true` to compare against
+comparison. The production default (user decision 2026-11-20) is the TVU rule
+with reference-capped cell spread: `tvu.use_cell_iqr` and
+`tvu.cap_own_sigma_at_reference` are `true`. Set `use_cell_iqr` to `false`
+for the TVU-only rule. With cell spread, the cell difference is compared against
 `k × sqrt(2 × TVU(d)² + σ_own² + σ_ref²)`, with
 `k = tvu.spread_difference_multiplier` (default `2`) and `σ = IQR / 1.349`.
 The reference spread is the median of the other cruise spreads, excluding
@@ -309,8 +311,10 @@ systematic-bias limit is `sqrt(TVU(median reference depth)² + median(σ_own² +
 over the comparable cells. The evidence tables record the spreads and
 effective limits. The JAMSTEC fixed-threshold action is unchanged.
 
-With `tvu.use_cell_iqr` enabled, set `tvu.cap_own_sigma_at_reference` to
-`true` to use `min(σ_own, σ_ref)` in both limits. If the reference spread is
+With `tvu.cap_own_sigma_at_reference` set to `true`, both limits use
+`min(σ_own, σ_ref)`, so a unit's own blunders cannot widen its tolerance
+(KIWI07RR: 198 cells with |r| > 1 km pass without the cap; see
+`.trellis/tasks/11-20-swath-standard-qc/cross_cruise_qc.md`). If the reference spread is
 unavailable or zero, both spread terms are zero. The evidence table keeps
 the uncapped input spreads and records the effective cell variance.
 

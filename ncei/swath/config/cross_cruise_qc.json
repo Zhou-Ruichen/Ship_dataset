@@ -5,13 +5,14 @@
     "a_m": 1.0,
     "b": 0.023,
     "difference_multiplier": 2.8284271247461903,
-    "use_cell_iqr": false,
+    "use_cell_iqr": true,
     "spread_difference_multiplier": 2.0,
     "min_overlap": 20,
     "review_fraction": 0.05,
     "exclude_fraction": 0.50,
     "min_segment_cells": 3,
-    "max_ping_gap_seconds": 120
+    "max_ping_gap_seconds": 120,
+    "cap_own_sigma_at_reference": true
   },
   "jamstec": {
     "min_overlap": 50,

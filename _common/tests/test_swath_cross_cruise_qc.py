@@ -56,7 +56,7 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
             "iqr_depth_m": np.array([2.0, 90.0, 1.0, 3.0, 5.0, 5.0]) * qc_evidence.NORMAL_IQR,
         })
         jamstec = pd.DataFrame({"cell": [1], "jamstec_reference_m": [100.0]})
-        tvu = self.config["tvu"]
+        tvu = {**self.config["tvu"], "use_cell_iqr": False, "cap_own_sigma_at_reference": False}
         iqr = {**tvu, "use_cell_iqr": True}
         plain = qc_evidence.depth_evidence(cells, jamstec, tvu, 2, file_cells=True)
         extended = qc_evidence.depth_evidence(cells, jamstec, iqr, 2, file_cells=True)
