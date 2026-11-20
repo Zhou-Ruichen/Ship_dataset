@@ -35,12 +35,10 @@ Usage:
 
 import argparse
 import logging
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 from _common.file_io import atomic_write_df, write_errors_tsv
@@ -98,6 +96,9 @@ def get_run_paths(run_label: str, cell_size: str):
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Read file-cell parquets
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Merge logic
 # ---------------------------------------------------------------------------
 def read_file_cells(
     manifest_ok: pd.DataFrame,
@@ -168,9 +169,6 @@ def read_file_cells(
     return fc, manifest_entries, errors
 
 
-# ---------------------------------------------------------------------------
-# Merge logic
-# ---------------------------------------------------------------------------
 def merge_cells(fc: pd.DataFrame, cell_size: str, logger: logging.Logger) -> pd.DataFrame:
     """Build file-balanced grid cells from the 04b input manifest."""
     logger.info(f"Merging {len(fc):,} file-cell rows into global cells...")

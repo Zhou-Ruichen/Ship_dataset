@@ -3,7 +3,7 @@
 import argparse
 import csv
 import json
-from pathlib import Path
+import re
 
 import netCDF4
 import numpy as np
@@ -17,7 +17,8 @@ from check_samples import OUTPUT, REPO, SOURCE
 
 SUFFIXES = {".parquet", ".tsv", ".csv", ".json", ".nc", ".dat"}
 EXECUTION_FIELDS = {"elapsed_s", "elapsed_seconds", "runtime_s", "runtime_seconds",
-                    "generated_at", "date_created", "created_at", "generated_at_utc"}
+                    "wall_seconds", "worker_peak_rss_mib", "generated_at", "date_created",
+                    "created_at", "generated_at_utc"}
 
 
 def products(root):
@@ -25,12 +26,13 @@ def products(root):
         path.relative_to(root): path
         for path in root.rglob("*")
         if path.suffix in SUFFIXES and path.is_file() and not path.is_symlink()
-        and "inputs" not in path.relative_to(root).parts
+        and "inputs" not in path.relative_to(root).parts and path.name != "comparison_results.tsv"
     }
 
 
 def normalize(text, stage):
     return (text.replace(str(REPO), str(SOURCE))
+            .replace("../ship/ncei/derived/declutter_check_20261120/", "ncei/derived/declutter_check_20261120/")
             .replace(f"declutter_check_20261120/{stage}/", "declutter_check_20261120/SAMPLE/")
             .replace(f"declutter_check_20261120/{stage}\\", "declutter_check_20261120/SAMPLE\\"))
 
@@ -39,7 +41,7 @@ def table(path, stage):
     if path.suffix == ".parquet":
         schema = pq.read_schema(path)
         frame = pl.read_parquet(path)
-    elif path.stat().st_size == 0:
+    elif path.stat().st_size < 8 and not path.read_bytes().strip():
         schema, frame = None, pl.DataFrame()
     else:
         schema = None
@@ -48,16 +50,23 @@ def table(path, stage):
     text_fields = [column for column, dtype in frame.schema.items() if dtype == pl.String]
     frame = frame.with_columns(
         pl.col(column).str.replace_all(str(REPO), str(SOURCE), literal=True)
+        .str.replace_all("../ship/ncei/derived/declutter_check_20261120/",
+                         "ncei/derived/declutter_check_20261120/", literal=True)
         .str.replace_all(f"declutter_check_20261120/{stage}/",
                          "declutter_check_20261120/SAMPLE/", literal=True)
         for column in text_fields
     )
+    if path.stem == "affected_cells_by_candidate":
+        frame = frame.sort(["candidate_type", "candidate_id"])
     return schema, frame.drop(EXECUTION_FIELDS.intersection(frame.columns))
 
 
 def metadata(value, stage):
     if isinstance(value, dict):
-        return {key: metadata(item, stage) for key, item in value.items()
+        return {key: metadata(
+            re.sub(r"^\d{4}-\d{2}-\d{2}T\S+ ", "", item) if key == "history" and isinstance(item, str) else item,
+            stage,
+        ) for key, item in value.items()
                 if key not in EXECUTION_FIELDS}
     if isinstance(value, list):
         return [metadata(item, stage) for item in value]
@@ -75,10 +84,12 @@ def netcdf(left, right, stage):
         for name, variable in expected.variables.items():
             observed = actual.variables[name]
             assert (variable.dtype, variable.dimensions) == (observed.dtype, observed.dimensions), name
-            assert metadata(dict(variable.__dict__), "baseline") == metadata(dict(observed.__dict__), stage), name
+            np.testing.assert_equal(metadata(dict(variable.__dict__), "baseline"),
+                                    metadata(dict(observed.__dict__), stage), err_msg=name)
             np.testing.assert_array_equal(np.ma.getmaskarray(variable[:]), np.ma.getmaskarray(observed[:]))
             np.testing.assert_array_equal(np.ma.compressed(variable[:]), np.ma.compressed(observed[:]))
-        assert metadata(dict(expected.__dict__), "baseline") == metadata(dict(actual.__dict__), stage)
+        np.testing.assert_equal(metadata(dict(expected.__dict__), "baseline"),
+                                metadata(dict(actual.__dict__), stage))
         return "", len(actual.variables)
 
 

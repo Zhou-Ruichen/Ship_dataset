@@ -34,25 +34,27 @@ Usage:
 
 import argparse
 import logging
-import os
 import sys
 from datetime import datetime
-from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
-from _common.file_disposition import DispositionRule, first_match
-from _common.overlap_residuals import (
-    leave_one_group_out_residuals,
-    residual_stats,
-    residuals_to_cell_reference,
-)
+from _common.overlap_residuals import leave_one_group_out_residuals, residual_stats, residuals_to_cell_reference
 from _common.script_utils import setup_logging
 
 from ._paths import PROJECT_ROOT
 from .io import atomic_write_parquet, atomic_write_tsv, write_errors_tsv
 from .rules import load_extreme_bias_rules
+from .extreme_bias_report import write_report
+from .bias_actions import (
+    EXCLUDE_ABS_MEDIAN,
+    EXCLUDE_MIN_OVERLAP,
+    HIGH_VARIANCE_RMSE,
+    REVIEW_ABS_MEDIAN_HIGH,
+    REVIEW_ABS_MEDIAN_LOW,
+    _classify_action as _classify_action,
+    apply_recommendations,
+)
 
 ROOT_DIR = PROJECT_ROOT
 
@@ -67,11 +69,6 @@ LOG_DIR = ROOT_DIR / "output" / "logs"
 VALID_RUN_LABELS = ("sample", "full")
 CELL_SIZES = {"1min": 1.0 / 60.0}
 
-EXCLUDE_MIN_OVERLAP = 50
-EXCLUDE_ABS_MEDIAN = 500.0
-REVIEW_ABS_MEDIAN_LOW = 50.0
-REVIEW_ABS_MEDIAN_HIGH = 500.0
-HIGH_VARIANCE_RMSE = 500.0
 
 FC_READ_COLUMNS = [
     "cell_id", "lon_center", "lat_center",
@@ -300,116 +297,6 @@ def aggregate_cruise_audit(
     return df
 
 
-RECOMMENDATION_RULES = (
-    DispositionRule(
-        "exclude_candidate", lambda row: pd.notna(row.file_prefix) and row.abs_file_median >= EXCLUDE_ABS_MEDIAN,
-        lambda row: f"{row.file_prefix}: abs(other_file_median)={row.abs_file_median:.1f}m >= {EXCLUDE_ABS_MEDIAN}m",
-    ),
-    DispositionRule(
-        "review_candidate", lambda row: pd.notna(row.file_prefix) and row.abs_file_median >= REVIEW_ABS_MEDIAN_LOW,
-        lambda row: f"{row.file_prefix}: abs(other_file_median)={row.abs_file_median:.1f}m in [{REVIEW_ABS_MEDIAN_LOW},{REVIEW_ABS_MEDIAN_HIGH})m",
-    ),
-    DispositionRule("keep", lambda row: pd.isna(row["median"]), "insufficient overlap data for classification"),
-    DispositionRule(
-        "exclude_candidate", lambda row: pd.notna(row.cruise_prefix) and row.abs_median > EXCLUDE_ABS_MEDIAN,
-        lambda row: f"{row.cruise_prefix}: abs(other_cruise_median)={row.abs_median:.1f}m > {EXCLUDE_ABS_MEDIAN}m",
-    ),
-    DispositionRule(
-        "exclude_candidate", lambda row: row.n_other_cruise >= EXCLUDE_MIN_OVERLAP and row.abs_median >= EXCLUDE_ABS_MEDIAN,
-        lambda row: f"n_other_cruise={int(row.n_other_cruise)}, abs(median)={row.abs_median:.1f}m >= {EXCLUDE_ABS_MEDIAN}m",
-    ),
-    DispositionRule(
-        "review_candidate",
-        lambda row: row.n_other_cruise >= EXCLUDE_MIN_OVERLAP and REVIEW_ABS_MEDIAN_LOW <= row.abs_median < REVIEW_ABS_MEDIAN_HIGH,
-        lambda row: f"n_other_cruise={int(row.n_other_cruise)}, abs(median)={row.abs_median:.1f}m in [{REVIEW_ABS_MEDIAN_LOW},{REVIEW_ABS_MEDIAN_HIGH})m",
-    ),
-    DispositionRule(
-        "high_variance_review", lambda row: row.abs_median < REVIEW_ABS_MEDIAN_LOW and pd.notna(row.rmse) and row.rmse >= HIGH_VARIANCE_RMSE,
-        lambda row: f"median={row['median']:.1f}m < {REVIEW_ABS_MEDIAN_LOW}m, RMSE={row.rmse:.1f}m >= {HIGH_VARIANCE_RMSE}m",
-    ),
-)
-
-
-def _classify_action(
-    n_other_cruise: float,
-    other_cruise_med: float,
-    other_cruise_rmse: float,
-    candidate_id: str,
-    candidate_type: str,
-    other_file_med: float = None,
-) -> tuple[str, str]:
-    """Classify recommended action for a candidate."""
-    rules = load_extreme_bias_rules()
-    matched_ids = [
-        rule.Index for rule in rules.itertuples()
-        if rule.candidate_type == candidate_type
-        and str(rule.cruise_equals) in candidate_id
-        and str(rule.filename_contains) in candidate_id
-    ]
-    matched = rules.loc[matched_ids]
-
-    file_rules = matched[matched["evidence_field"].eq("other_file")]
-    cruise_rules = matched[matched["evidence_field"].eq("other_cruise")]
-    evidence = pd.Series({
-        "file_prefix": None if file_rules.empty else file_rules.iloc[0]["reason_prefix"],
-        "cruise_prefix": None if cruise_rules.empty else cruise_rules.iloc[0]["reason_prefix"],
-        "abs_file_median": abs(other_file_med) if pd.notna(other_file_med) else np.nan,
-        "abs_median": abs(other_cruise_med) if pd.notna(other_cruise_med) else np.nan,
-        "median": other_cruise_med,
-        "rmse": other_cruise_rmse,
-        "n_other_cruise": n_other_cruise,
-    })
-    return first_match(evidence, RECOMMENDATION_RULES, ("keep", "no significant bias or variance detected"))
-
-
-def apply_recommendations(
-    file_audit: pd.DataFrame, cruise_audit: pd.DataFrame, logger: logging.Logger,
-) -> pd.DataFrame:
-    """Apply action classification to file and cruise audits. Returns combined actions TSV."""
-    actions = []
-
-    for _, row in file_audit.iterrows():
-        action, reason = _classify_action(
-            n_other_cruise=row.get("n_other_cruise_overlap_cells", 0),
-            other_cruise_med=row.get("residual_other_cruise_median", np.nan),
-            other_cruise_rmse=row.get("residual_other_cruise_rmse", np.nan),
-            candidate_id=row["file_id"],
-            candidate_type="file",
-            other_file_med=row.get("residual_other_file_median", np.nan),
-        )
-        file_audit.loc[row.name, "recommended_action"] = action
-        file_audit.loc[row.name, "action_reason"] = reason
-        actions.append({
-            "candidate_type": "file",
-            "candidate_id": row["file_id"],
-            "cruise_id_guess": row.get("cruise_id_guess", ""),
-            "recommended_action": action,
-            "action_reason": reason,
-        })
-
-    for _, row in cruise_audit.iterrows():
-        action, reason = _classify_action(
-            n_other_cruise=row.get("n_other_cruise_overlap_cells", 0),
-            other_cruise_med=row.get("residual_other_cruise_median", np.nan),
-            other_cruise_rmse=row.get("residual_other_cruise_rmse", np.nan),
-            candidate_id=row["cruise_id_guess"],
-            candidate_type="cruise",
-        )
-        cruise_audit.loc[row.name, "recommended_action"] = action
-        cruise_audit.loc[row.name, "action_reason"] = reason
-        actions.append({
-            "candidate_type": "cruise",
-            "candidate_id": row["cruise_id_guess"],
-            "cruise_id_guess": row["cruise_id_guess"],
-            "recommended_action": action,
-            "action_reason": reason,
-        })
-
-    actions_df = pd.DataFrame(actions)
-    logger.info(f"  Actions: {dict(actions_df['recommended_action'].value_counts())}")
-    return actions_df
-
-
 def compute_affected_cells(
     candidate_fc: pd.DataFrame,
     all_fc: pd.DataFrame,
@@ -509,100 +396,6 @@ def compute_affected_cells(
     df = pd.DataFrame(results)
     logger.info(f"  Affected cells computed for {len(df)} candidates")
     return df
-
-
-def write_report(
-    report_path: Path,
-    file_audit: pd.DataFrame,
-    cruise_audit: pd.DataFrame,
-    actions_df: pd.DataFrame,
-    affected_df: pd.DataFrame,
-    n_candidate_files: int,
-    n_candidate_cruises: int,
-    n_candidate_fc_rows: int,
-    run_label: str,
-    elapsed_s: float,
-    logger: logging.Logger,
-):
-    lines = [
-        f"# Extreme Bias Investigation Report — {run_label} (1min)",
-        f"",
-        f"Generated: {datetime.now().isoformat()}",
-        f"",
-        f"## Summary",
-        f"",
-        f"| Metric | Value |",
-        f"|--------|-------|",
-        f"| Candidate files | {n_candidate_files} |",
-        f"| Candidate cruises | {n_candidate_cruises} |",
-        f"| Candidate file-cell rows | {n_candidate_fc_rows:,} |",
-        f"| Elapsed | {elapsed_s:.1f}s |",
-        f"| Backend | pandas |",
-        f"",
-    ]
-
-    if len(actions_df) > 0:
-        lines.append(f"## Recommended actions")
-        lines.append(f"")
-        vc = actions_df["recommended_action"].value_counts()
-        for action, count in vc.items():
-            lines.append(f"- {action}: {count}")
-        lines.append(f"")
-
-    if len(file_audit) > 0:
-        lines.append(f"## File audit highlights")
-        lines.append(f"")
-        for _, r in file_audit.head(20).iterrows():
-            fid = str(r["file_id"])[:60]
-            lines.append(
-                f"- {fid}: action={r.get('recommended_action', 'N/A')}, "
-                f"other_cruise_med={r.get('residual_other_cruise_median', float('nan')):.1f}m, "
-                f"other_file_med={r.get('residual_other_file_median', float('nan')):.1f}m, "
-                f"n_overlap={int(r.get('n_overlap_file_cells', 0))}"
-            )
-        lines.append(f"")
-
-    if len(cruise_audit) > 0:
-        lines.append(f"## Cruise audit highlights")
-        lines.append(f"")
-        for _, r in cruise_audit.iterrows():
-            cid = str(r["cruise_id_guess"])
-            lines.append(
-                f"- {cid}: action={r.get('recommended_action', 'N/A')}, "
-                f"other_cruise_med={r.get('residual_other_cruise_median', float('nan')):.1f}m, "
-                f"n_overlap={int(r.get('n_overlap_file_cells', 0))}"
-            )
-        lines.append(f"")
-
-    if len(affected_df) > 0:
-        lines.append(f"## Affected cells (exclude/review candidates)")
-        lines.append(f"")
-        lines.append(f"| candidate_type | candidate_id | n_cells_total | n_lost_all | n_retained |")
-        lines.append(f"|----------------|--------------|---------------|------------|------------|")
-        for _, r in affected_df.iterrows():
-            cid = str(r["candidate_id"])[:50]
-            lines.append(
-                f"| {r['candidate_type']} | {cid} | {int(r['n_cells_total']):,} | "
-                f"{int(r['n_cells_lost_all_coverage']):,} | {int(r['n_cells_retained_coverage']):,} |"
-            )
-        lines.append(f"")
-
-    lines.append(f"## Thresholds")
-    lines.append(f"")
-    lines.append(f"| Threshold | Value |")
-    lines.append(f"|-----------|-------|")
-    lines.append(f"| exclude: min other-cruise overlap | {EXCLUDE_MIN_OVERLAP} |")
-    lines.append(f"| exclude: abs(other_cruise_median) | >= {EXCLUDE_ABS_MEDIAN} m |")
-    lines.append(f"| review: abs(other_cruise_median) | [{REVIEW_ABS_MEDIAN_LOW}, {REVIEW_ABS_MEDIAN_HIGH}) m |")
-    lines.append(f"| high_variance: RMSE | >= {HIGH_VARIANCE_RMSE} m |")
-    lines.append(f"")
-
-    content = "\n".join(lines)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = report_path.with_suffix(".md.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, report_path)
-    logger.info(f"Report written to {report_path}")
 
 
 def main(argv: list[str] | None = None):
@@ -767,6 +560,7 @@ def main(argv: list[str] | None = None):
         paths["report_path"], file_audit, cruise_audit, actions_df, affected_df,
         len(candidate_file_ids), len(candidate_cruise_ids), len(candidate_fc),
         run_label, elapsed_s, logger,
+        exclude_abs_median=EXCLUDE_ABS_MEDIAN, exclude_min_overlap=EXCLUDE_MIN_OVERLAP, high_variance_rmse=HIGH_VARIANCE_RMSE, review_abs_median_high=REVIEW_ABS_MEDIAN_HIGH, review_abs_median_low=REVIEW_ABS_MEDIAN_LOW,
     )
 
     # Final summary

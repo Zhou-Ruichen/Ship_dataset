@@ -50,10 +50,11 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import logging
+
+import argparse
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -66,7 +67,8 @@ ROOT_DIR = SCRIPT_DIR.parent
 REPO_ROOT = ROOT_DIR.parent  # ship/
 
 from _common.file_io import atomic_write_parquet, atomic_write_text
-from _common.script_utils import markdown_table, setup_logging
+from _common.script_utils import setup_logging
+from .clean_mrar_report import make_report
 
 MRAR_DIR = ROOT_DIR / "archive" / "zhoushuai_processed_M"
 DOCS_DIR = ROOT_DIR / "docs"
@@ -420,64 +422,6 @@ def clean_one_quadrant(
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def make_report(
-    audit_df: pd.DataFrame,
-    run_label: str,
-    elapsed_s: float,
-    bathy_out_path: Path,
-    land_out_path: Path,
-    audit_out_path: Path,
-) -> str:
-    suffix = "" if run_label == "full" else f"_{run_label}"
-    lines: list[str] = []
-    lines.append("# M.rar Cleaning Report (PR-F)")
-    lines.append("")
-    lines.append(f"Generated: {datetime.now(timezone.utc).isoformat()}")
-    lines.append(f"Run label: `{run_label}`")
-    lines.append(f"Cleaning version: `{CLEANING_VERSION}`")
-    lines.append(f"Elapsed: {elapsed_s:.1f}s")
-    lines.append("")
-    lines.append("## Rules")
-    lines.append("")
-    lines.append(f"- `depth_raw > {LAND_DEPTH_CUTOFF_M:.0f}` → land mask (sidecar).")
-    lines.append(
-        f"- `depth_raw < {DEPTH_CLIP_LOWER_M:.0f}` → nodata sentinel, dropped."
-    )
-    lines.append(
-        f"- `{DEPTH_CLIP_LOWER_M:.0f} ≤ depth_raw ≤ {LAND_DEPTH_CUTOFF_M:.0f}` → "
-        "bathymetry, kept; sign-flipped to positive-down."
-    )
-    lines.append("")
-    lines.append("## Per-quadrant cleaning split")
-    lines.append("")
-    cols = [
-        "quadrant",
-        "rows_in",
-        "rows_land",
-        "rows_nodata",
-        "rows_bathymetry",
-        "rows_nan_depth",
-    ]
-    lines.extend(markdown_table(audit_df[cols], max_rows=20, decimals=3))
-    lines.append("## Per-quadrant ranges")
-    lines.append("")
-    cols = [
-        "quadrant",
-        "lon_min",
-        "lon_max",
-        "lat_min",
-        "lat_max",
-        "depth_min_bathy_raw",
-        "depth_max_bathy_raw",
-    ]
-    lines.extend(markdown_table(audit_df[cols], max_rows=20, decimals=3))
-    lines.append("## Output paths")
-    lines.append("")
-    lines.append(f"- Bathymetry parquet: `{bathy_out_path.relative_to(SCRIPT_DIR.parent.parent)}`")
-    lines.append(f"- Land mask parquet: `{land_out_path.relative_to(SCRIPT_DIR.parent.parent)}`")
-    lines.append(f"- Audit parquet: `{audit_out_path.relative_to(SCRIPT_DIR.parent.parent)}`")
-    lines.append("")
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
             bathy_out_path=paths["bathy_pq"],
             land_out_path=paths["land_pq"],
             audit_out_path=paths["audit_pq"],
+            cleaning_version=CLEANING_VERSION, depth_clip_lower_m=DEPTH_CLIP_LOWER_M, land_depth_cutoff_m=LAND_DEPTH_CUTOFF_M, script_dir=SCRIPT_DIR,
         ),
         paths["report_md"],
     )

@@ -42,16 +42,13 @@ parentheses. No Python eval is used.
 
 from __future__ import annotations
 
-import argparse
-import csv
 import logging
+
+import argparse
 import math
-import os
-import re
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import numpy as np
 import pandas as pd
@@ -61,12 +58,26 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 ROOT_DIR = SCRIPT_DIR.parent  # ncei/
 REPO_ROOT = ROOT_DIR.parent   # ship/
 
+from _common.cells import compute_lat_band
 from .quality_inputs import BRANCHES, branch_cells_dir, read_required_parquet
-from .quality_overlap import cross_overlap_paths, run_branch_overlap, run_source_overlap
+from .branch_overlap import cross_overlap_paths, run_branch_overlap
+from .source_overlap import run_source_overlap
 from .run_labels import suffix_for_run
 
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
-from _common.script_utils import markdown_table, setup_logging
+from _common.script_utils import setup_logging
+from .quality_policy_report import make_report
+from .policy_rules import (
+    DEPTH_BINS,
+    Rule,
+    load_rules,
+    safe_bool_series,
+)
+from .policy_evidence import (
+    EvalContext,
+    SliceTables,
+    right_open_bins,
+)
 
 DERIVED_DIR = ROOT_DIR / "derived"
 DOCS_DIR = ROOT_DIR / "docs"
@@ -86,7 +97,6 @@ BRANCH_ROLE = {
     "multibeam_ncei": "multibeam_supplement",
     "regional_mrar": "regional_experiment",
 }
-PAIR_LABELS = ("mb_vs_mrar", "mb_vs_sb", "mrar_vs_sb")
 PAIR_BRANCHES = {
     "mb_vs_mrar": ("multibeam_ncei", "regional_mrar"),
     "mb_vs_sb": ("multibeam_ncei", "singlebeam"),
@@ -96,11 +106,6 @@ PAIR_BRANCHES = {
 VALID_RUN_LABELS = ("sample", "test100", "full")
 POLICY_ENFORCE_VERSION = "ncei_policy_enforce_v0.1.0"
 
-LAT_BAND_VALUES = list(range(-90, 90, 10))
-DEPTH_BINS = [0, 200, 500, 2000, 4000, 6000, 11500]
-DEPTH_BIN_LEFT_EDGES = DEPTH_BINS[:-1]
-DUP_RATIO_BINS = [0.0, 0.01, 0.1, 0.5, 1.0]
-N_UNIQUE_TRIPLES_BINS = [1, 10, 100, 1000, 10000, float("inf")]
 
 # Sample mode keeps enough rows to exercise all branches without producing a
 # large sidecar. The branch-specific 50/2000/5000 targets mirror the brief's
@@ -161,36 +166,6 @@ OUTPUT_COLUMNS = [
     "source_risk_class",
 ]
 
-ALLOWED_TIERS = {
-    "high_confidence",
-    "medium_confidence",
-    "low_confidence",
-    "review_or_sensitivity_only",
-}
-
-CELL_REF_NAMES = {
-    "n_track_cells",
-    "n_unique_triples_total",
-    "n_points_pass_total",
-    "duplicate_ratio_cell",
-    "manual_review_any",
-    "lat_band_10deg",
-    "depth_bin",
-    "branch",
-    "in_cross_pair",
-    "n_cross_branch_overlap",
-}
-SLICE_KEYS = {"within_branch", "cross_branch", "within_or_cross", "mb_vs_mrar", "mb_vs_sb", "mrar_vs_sb"}
-SLICE_FIELDS = {
-    "abs_residual_p95",
-    "abs_residual_p99",
-    "within_branch_abs_residual_p95",
-    "cross_branch_abs_residual_p95",
-    "cross_branch_abs_residual_max_p95",
-    "cross_branch_abs_residual_p99",
-    "rmse",
-}
-
 
 # ---------------------------------------------------------------------------
 # Path / logging / atomic-write helpers
@@ -222,23 +197,6 @@ def existing_outputs(paths: dict[str, Path]) -> list[Path]:
 # ---------------------------------------------------------------------------
 # Binning / sampling helpers
 # ---------------------------------------------------------------------------
-def compute_lat_band(lat_center: pd.Series) -> pd.Series:
-    values = np.floor(pd.to_numeric(lat_center, errors="coerce").astype(float) / 10.0) * 10.0
-    values = values.clip(-90, 80)
-    return values.astype("Int64")
-
-
-def right_open_bins(values: pd.Series, bins: Sequence[float]) -> pd.DataFrame:
-    arr = pd.to_numeric(values, errors="coerce").to_numpy(dtype=np.float64)
-    edges = np.asarray(bins, dtype=np.float64)
-    idx = np.searchsorted(edges, arr, side="right") - 1
-    idx = np.where(np.isnan(arr), -1, idx)
-    idx = np.clip(idx, 0, len(edges) - 2)
-    lo = np.where(np.isnan(arr), np.nan, edges[idx])
-    hi = np.where(np.isnan(arr), np.nan, edges[idx + 1])
-    return pd.DataFrame({"lo": lo, "hi": hi}, index=values.index)
-
-
 def add_depth_bins(cells: pd.DataFrame) -> pd.DataFrame:
     out = cells.copy()
     clipped = pd.to_numeric(out["median_depth_m"], errors="coerce").clip(lower=0.0, upper=11500.0)
@@ -270,538 +228,19 @@ def stratified_sample(df: pd.DataFrame, branch: str, run_label: str) -> pd.DataF
     return sampled.reset_index(drop=True)
 
 
-def first_sentence(text: str) -> str:
-    text = "" if pd.isna(text) else str(text).strip()
-    if not text:
-        return ""
-    match = re.search(r"(?<=[.!?。！？])\s+", text)
-    return text[: match.start()].strip() if match else text
-
-
-def safe_bool_series(series: pd.Series, index: pd.Index) -> pd.Series:
-    if not isinstance(series, pd.Series):
-        return pd.Series(bool(series), index=index, dtype=bool)
-    return series.reindex(index).fillna(False).astype(bool)
-
-
 # ---------------------------------------------------------------------------
 # Filter parser for applies_to_*_filter
 # ---------------------------------------------------------------------------
-def parse_exact_membership_filter(
-    filter_text: str,
-    allowed_values: Sequence[int],
-    *,
-    upper_inclusive: bool = True,
-) -> set[int] | None:
-    """Parse exact left-edge membership filters.
-
-    Returns None for "*" (all values). For ranges, only exact members of
-    `allowed_values` inside the interval are returned; range endpoints
-    that are not valid bin/band left edges do not create synthetic members.
-
-    The lat-band and depth-bin filters in the semantic lock (§1.2) use
-    asymmetric interval conventions:
-
-    * Lat-band ranges are closed on band labels: ``"-70..-50"`` →
-      ``{-70, -60, -50}`` (3 bands). Use ``upper_inclusive=True``.
-    * Depth-bin ranges are half-open on bin-left-edges: ``"0..200"`` →
-      ``{0}`` (only the bin ``[0, 200)``), ``"500..6000"`` →
-      ``{500, 2000, 4000}`` (3 bins). Use ``upper_inclusive=False``.
-    """
-    text = str(filter_text).strip()
-    if text == "*" or text == "":
-        return None
-    allowed = [int(v) for v in allowed_values]
-    selected: set[int] = set()
-    for part in text.split(","):
-        token = part.strip()
-        if not token:
-            continue
-        if ".." in token:
-            lo_s, hi_s = token.split("..", 1)
-            lo = int(float(lo_s))
-            hi = int(float(hi_s))
-            if upper_inclusive:
-                selected.update(v for v in allowed if lo <= v <= hi)
-            else:
-                selected.update(v for v in allowed if lo <= v < hi)
-        else:
-            val = int(float(token))
-            if val in allowed:
-                selected.add(val)
-    return selected
 
 
 # ---------------------------------------------------------------------------
 # Restricted condition parser
 # ---------------------------------------------------------------------------
-@dataclass(frozen=True)
-class Token:
-    kind: str
-    value: object
-
-
-TOKEN_RE = re.compile(
-    r"\s*(?:(?P<NUMBER>-?\d+(?:\.\d+)?)|(?P<STRING>'[^']*'|\"[^\"]*\")|"
-    r"(?P<OP>>=|<=|==|<|>)|(?P<RANGE>\.\.)|(?P<LPAREN>\()|(?P<RPAREN>\))|"
-    r"(?P<LBRACK>\[)|(?P<RBRACK>\])|(?P<COMMA>,)|(?P<IDENT>[A-Za-z_][A-Za-z0-9_.]*))"
-)
-
-
-def tokenize(expr: str) -> list[Token]:
-    tokens: list[Token] = []
-    pos = 0
-    while pos < len(expr):
-        match = TOKEN_RE.match(expr, pos)
-        if not match:
-            raise ValueError(f"cannot tokenize condition near: {expr[pos:pos+40]!r}")
-        pos = match.end()
-        kind = match.lastgroup
-        raw = match.group(kind) if kind else ""
-        if kind == "NUMBER":
-            value: object = float(raw) if "." in raw else int(raw)
-            tokens.append(Token("NUMBER", value))
-        elif kind == "STRING":
-            tokens.append(Token("STRING", raw[1:-1]))
-        elif kind == "IDENT":
-            upper = raw.upper()
-            if upper in {"AND", "OR", "NOT", "IN", "TRUE", "FALSE"}:
-                tokens.append(Token(upper, upper))
-            else:
-                tokens.append(Token("IDENT", raw))
-        elif kind:
-            tokens.append(Token(kind, raw))
-    tokens.append(Token("EOF", ""))
-    return tokens
-
-
-class ExprNode:
-    def eval(self, df: pd.DataFrame, ctx: "EvalContext") -> pd.Series:
-        raise NotImplementedError
-
-
-class ValueNode:
-    def value(self, df: pd.DataFrame, ctx: "EvalContext") -> object:
-        raise NotImplementedError
-
-
-@dataclass(frozen=True)
-class Literal(ValueNode):
-    raw: object
-
-    def value(self, df: pd.DataFrame, ctx: "EvalContext") -> object:
-        return self.raw
-
-
-@dataclass(frozen=True)
-class Ref(ValueNode):
-    name: str
-
-    def value(self, df: pd.DataFrame, ctx: "EvalContext") -> object:
-        if self.name in CELL_REF_NAMES:
-            if self.name not in df.columns:
-                raise ValueError(f"condition references missing cell column {self.name!r}")
-            return df[self.name]
-        if self.name.startswith("slice."):
-            parts = self.name.split(".")
-            if len(parts) != 3 or parts[1] not in SLICE_KEYS or parts[2] not in SLICE_FIELDS:
-                raise ValueError(f"invalid slice reference {self.name!r}")
-            return ctx.lookup_slice(parts[1], parts[2])
-        raise ValueError(f"condition references unsupported identifier {self.name!r}")
-
-
-@dataclass(frozen=True)
-class Compare(ExprNode):
-    left: ValueNode
-    op: str
-    right: ValueNode
-
-    def eval(self, df: pd.DataFrame, ctx: "EvalContext") -> pd.Series:
-        left_val = self.left.value(df, ctx)
-        right_val = self.right.value(df, ctx)
-        index = df.index
-
-        # Special membership-style equality for the pipe-delimited pair-label
-        # sidecar: `in_cross_pair == 'mb_vs_mrar'` means "the cell appears in
-        # that pair", not literal string equality against the whole list.
-        if isinstance(self.left, Ref) and self.left.name == "in_cross_pair" and isinstance(right_val, str) and self.op == "==":
-            return pd.Series(left_val, index=index).fillna("").astype(str).str.split("|").apply(lambda vals: right_val in vals)
-        if isinstance(self.right, Ref) and self.right.name == "in_cross_pair" and isinstance(left_val, str) and self.op == "==":
-            return pd.Series(right_val, index=index).fillna("").astype(str).str.split("|").apply(lambda vals: left_val in vals)
-
-        if not isinstance(left_val, pd.Series):
-            left_val = pd.Series(left_val, index=index)
-        if not isinstance(right_val, pd.Series):
-            right_val = pd.Series(right_val, index=index)
-        left_val = left_val.reindex(index)
-        right_val = right_val.reindex(index)
-
-        if self.op == ">=":
-            out = left_val >= right_val
-        elif self.op == "<=":
-            out = left_val <= right_val
-        elif self.op == "==":
-            out = left_val == right_val
-        elif self.op == "<":
-            out = left_val < right_val
-        elif self.op == ">":
-            out = left_val > right_val
-        else:
-            raise ValueError(f"unsupported comparison op {self.op!r}")
-        return out.fillna(False).astype(bool)
-
-
-@dataclass(frozen=True)
-class InSet(ExprNode):
-    left: ValueNode
-    values: tuple[object, ...]
-
-    def eval(self, df: pd.DataFrame, ctx: "EvalContext") -> pd.Series:
-        left_val = self.left.value(df, ctx)
-        if not isinstance(left_val, pd.Series):
-            left_val = pd.Series(left_val, index=df.index)
-        return left_val.reindex(df.index).isin(list(self.values)).fillna(False).astype(bool)
-
-
-@dataclass(frozen=True)
-class And(ExprNode):
-    left: ExprNode
-    right: ExprNode
-
-    def eval(self, df: pd.DataFrame, ctx: "EvalContext") -> pd.Series:
-        return safe_bool_series(self.left.eval(df, ctx), df.index) & safe_bool_series(self.right.eval(df, ctx), df.index)
-
-
-@dataclass(frozen=True)
-class Or(ExprNode):
-    left: ExprNode
-    right: ExprNode
-
-    def eval(self, df: pd.DataFrame, ctx: "EvalContext") -> pd.Series:
-        return safe_bool_series(self.left.eval(df, ctx), df.index) | safe_bool_series(self.right.eval(df, ctx), df.index)
-
-
-@dataclass(frozen=True)
-class Not(ExprNode):
-    node: ExprNode
-
-    def eval(self, df: pd.DataFrame, ctx: "EvalContext") -> pd.Series:
-        return ~safe_bool_series(self.node.eval(df, ctx), df.index)
-
-
-class Parser:
-    def __init__(self, tokens: list[Token]):
-        self.tokens = tokens
-        self.pos = 0
-
-    def current(self) -> Token:
-        return self.tokens[self.pos]
-
-    def accept(self, kind: str) -> Token | None:
-        if self.current().kind == kind:
-            tok = self.current()
-            self.pos += 1
-            return tok
-        return None
-
-    def expect(self, kind: str) -> Token:
-        tok = self.accept(kind)
-        if tok is None:
-            raise ValueError(f"expected {kind}, got {self.current().kind} ({self.current().value!r})")
-        return tok
-
-    def parse(self) -> ExprNode:
-        node = self.parse_or()
-        self.expect("EOF")
-        return node
-
-    def parse_or(self) -> ExprNode:
-        node = self.parse_and()
-        while self.accept("OR"):
-            node = Or(node, self.parse_and())
-        return node
-
-    def parse_and(self) -> ExprNode:
-        node = self.parse_not()
-        while self.accept("AND"):
-            node = And(node, self.parse_not())
-        return node
-
-    def parse_not(self) -> ExprNode:
-        if self.accept("NOT"):
-            return Not(self.parse_not())
-        return self.parse_atom()
-
-    def parse_atom(self) -> ExprNode:
-        if self.accept("LPAREN"):
-            node = self.parse_or()
-            self.expect("RPAREN")
-            return node
-        left = self.parse_value()
-        if self.accept("IN"):
-            values = self.parse_in_values()
-            return InSet(left, tuple(values))
-        op = self.expect("OP").value
-        right = self.parse_value()
-        return Compare(left, str(op), right)
-
-    def parse_in_values(self) -> list[object]:
-        self.expect("LBRACK")
-        first = self.parse_value()
-        if self.accept("RANGE"):
-            second = self.parse_value()
-            self.expect("RBRACK")
-            lo = first.raw if isinstance(first, Literal) else None
-            hi = second.raw if isinstance(second, Literal) else None
-            if not isinstance(lo, (int, float)) or not isinstance(hi, (int, float)):
-                raise ValueError("range values inside IN must be numeric literals")
-            return list(range(int(lo), int(hi) + 1))
-        values = [first.raw if isinstance(first, Literal) else _literal_from_ref_for_set(first)]
-        while self.accept("COMMA"):
-            value = self.parse_value()
-            values.append(value.raw if isinstance(value, Literal) else _literal_from_ref_for_set(value))
-        self.expect("RBRACK")
-        return values
-
-    def parse_value(self) -> ValueNode:
-        tok = self.current()
-        if tok.kind in {"NUMBER", "STRING"}:
-            self.pos += 1
-            return Literal(tok.value)
-        if tok.kind == "TRUE":
-            self.pos += 1
-            return Literal(True)
-        if tok.kind == "FALSE":
-            self.pos += 1
-            return Literal(False)
-        if tok.kind == "IDENT":
-            self.pos += 1
-            return Ref(str(tok.value))
-        raise ValueError(f"expected value, got {tok.kind} ({tok.value!r})")
-
-
-def _literal_from_ref_for_set(value: ValueNode) -> object:
-    # The locked grammar does not need cell refs in set literals; this helper
-    # keeps failures explicit instead of silently treating refs as strings.
-    raise ValueError(f"non-literal set member is unsupported: {value!r}")
-
-
-def parse_condition(expr: str) -> ExprNode:
-    return Parser(tokenize(expr)).parse()
 
 
 # ---------------------------------------------------------------------------
 # Rule model and slice lookup
 # ---------------------------------------------------------------------------
-@dataclass(frozen=True)
-class Rule:
-    rule_id: str
-    candidate_tier: str
-    applies_to_branch: str
-    lat_filter: set[int] | None
-    depth_filter: set[int] | None
-    recommended_weight: float
-    exclude_from_primary: bool
-    notes: str
-    priority: int | None
-    applies_as: str
-    condition_canonical: str
-    slice_lookup_table: str
-    ast: ExprNode
-
-    @property
-    def description(self) -> str:
-        return first_sentence(self.notes)
-
-
-def parse_bool(value: object) -> bool:
-    text = str(value).strip().lower()
-    if text in {"true", "1", "yes", "y"}:
-        return True
-    if text in {"false", "0", "no", "n", ""}:
-        return False
-    raise ValueError(f"cannot parse bool value {value!r}")
-
-
-def load_rules(path: Path = RULES_PATH) -> tuple[list[Rule], list[Rule]]:
-    if not path.exists():
-        raise FileNotFoundError(f"enforced rules TSV not found: {path}")
-    rows: list[dict[str, str]] = []
-    with path.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh, delimiter="\t")
-        for row in reader:
-            rows.append(row)
-    if len(rows) != 16:
-        raise ValueError(f"expected 16 enforced-rule rows, got {len(rows)}")
-
-    rules: list[Rule] = []
-    for row in rows:
-        tier = row["candidate_tier"].strip()
-        if tier not in ALLOWED_TIERS:
-            raise ValueError(f"{row['rule_id']}: invalid tier {tier!r}")
-        applies_as = row["applies_as"].strip()
-        priority_text = row["priority"].strip()
-        priority = int(priority_text) if priority_text else None
-        condition = row["condition_canonical"].strip()
-        rules.append(
-            Rule(
-                rule_id=row["rule_id"].strip(),
-                candidate_tier=tier,
-                applies_to_branch=row["applies_to_branch"].strip(),
-                lat_filter=parse_exact_membership_filter(row["applies_to_lat_band_filter"], LAT_BAND_VALUES),
-                depth_filter=parse_exact_membership_filter(row["applies_to_depth_bin_filter"], DEPTH_BIN_LEFT_EDGES, upper_inclusive=False),
-                recommended_weight=float(row["recommended_weight"]),
-                exclude_from_primary=parse_bool(row["exclude_from_primary"]),
-                notes=row["notes"],
-                priority=priority,
-                applies_as=applies_as,
-                condition_canonical=condition,
-                slice_lookup_table=row["slice_lookup_table"].strip(),
-                ast=parse_condition(condition),
-            )
-        )
-
-    first_match = [r for r in rules if r.applies_as == "first_match"]
-    invariants = [r for r in rules if r.applies_as == "invariant"]
-    if len(first_match) != 15 or len(invariants) != 1:
-        raise ValueError(f"expected 15 first_match + 1 invariant, got {len(first_match)} + {len(invariants)}")
-    priorities = [r.priority for r in first_match]
-    if sorted(priorities) != list(range(1, 16)):
-        raise ValueError(f"first_match priorities must be exactly 1..15, got {priorities}")
-    if any(r.priority is not None for r in invariants):
-        raise ValueError("invariant rules must not have priorities")
-    return sorted(first_match, key=lambda r: int(r.priority or 99)), invariants
-
-
-class SliceTables:
-    def __init__(self, lat_depth: pd.DataFrame, source_pair: pd.DataFrame):
-        self.lat_depth = lat_depth.copy()
-        self.source_pair = source_pair.copy()
-        self._normalize()
-
-    def _normalize(self) -> None:
-        if not self.lat_depth.empty:
-            for col in ["lat_band_10deg", "depth_bin_lo", "depth_bin_hi"]:
-                if col in self.lat_depth.columns:
-                    self.lat_depth[col] = pd.to_numeric(self.lat_depth[col], errors="coerce").astype("Int64")
-        if not self.source_pair.empty:
-            for col in ["dup_bin_lo", "dup_bin_hi", "n_unique_lo", "n_unique_hi"]:
-                if col in self.source_pair.columns:
-                    self.source_pair[col] = pd.to_numeric(self.source_pair[col], errors="coerce")
-
-    @staticmethod
-    def load(calibration_dir: Path) -> SliceTables:
-        return SliceTables(
-            pd.read_parquet(calibration_dir / "quality_calibration_by_lat_depth.parquet"),
-            pd.read_parquet(calibration_dir / "quality_calibration_by_source_pair.parquet"),
-        )
-
-    def lookup_lat_depth(self, cells: pd.DataFrame, slice_key: str, slice_field: str) -> pd.Series:
-        if self.lat_depth.empty:
-            return pd.Series(np.nan, index=cells.index, dtype="float64")
-        key_cols = ["branch", "lat_band_10deg", "depth_bin_lo", "depth_bin_hi"]
-        missing = [col for col in key_cols if col not in self.lat_depth.columns]
-        if missing:
-            raise ValueError(f"by_lat_depth calibration missing join keys: {missing}")
-        col = self._lat_depth_column(slice_key, slice_field)
-        if col is None or col not in self.lat_depth.columns:
-            return pd.Series(np.nan, index=cells.index, dtype="float64")
-        lookup = self.lat_depth[key_cols + [col]].copy().rename(columns={col: "__slice_value"})
-        merged = cells.reset_index(names="__idx")[ ["__idx"] + key_cols ].merge(lookup, on=key_cols, how="left")
-        return merged.set_index("__idx")["__slice_value"].reindex(cells.index)
-
-    def _lat_depth_column(self, slice_key: str, slice_field: str) -> str | None:
-        if slice_key == "within_or_cross" and slice_field == "abs_residual_p95":
-            return "__within_or_cross_abs_residual_p95"
-        if slice_key == "within_branch" and slice_field in {"abs_residual_p95", "within_branch_abs_residual_p95"}:
-            return "within_branch_residual_p95"
-        if slice_key == "cross_branch" and slice_field in {"abs_residual_p95", "cross_branch_abs_residual_p95", "cross_branch_abs_residual_max_p95"}:
-            for col in ("cross_branch_abs_residual_p95", "cross_branch_residual_max_p95"):
-                if col in self.lat_depth.columns:
-                    return col
-        if slice_key == "cross_branch" and slice_field == "abs_residual_p99":
-            for col in ("cross_branch_abs_residual_p99", "cross_branch_residual_max_p99", "cross_branch_residual_p99"):
-                if col in self.lat_depth.columns:
-                    return col
-        return None
-
-    def prepare_lat_depth_for_within_or_cross(self) -> None:
-        if self.lat_depth.empty or "__within_or_cross_abs_residual_p95" in self.lat_depth.columns:
-            return
-        candidates = []
-        if "within_branch_residual_p95" in self.lat_depth.columns:
-            candidates.append(pd.to_numeric(self.lat_depth["within_branch_residual_p95"], errors="coerce"))
-        for col in ("cross_branch_abs_residual_p95", "cross_branch_residual_max_p95"):
-            if col in self.lat_depth.columns:
-                candidates.append(pd.to_numeric(self.lat_depth[col], errors="coerce"))
-                break
-        if not candidates:
-            self.lat_depth["__within_or_cross_abs_residual_p95"] = np.nan
-        else:
-            self.lat_depth["__within_or_cross_abs_residual_p95"] = pd.concat(candidates, axis=1).min(axis=1, skipna=True)
-
-    def lookup_source_pair(self, cells: pd.DataFrame, slice_key: str, slice_field: str) -> pd.Series:
-        if slice_key not in PAIR_LABELS:
-            return pd.Series(np.nan, index=cells.index, dtype="float64")
-        if self.source_pair.empty:
-            return pd.Series(np.nan, index=cells.index, dtype="float64")
-        col = self._source_pair_column(slice_field)
-        if col is None or col not in self.source_pair.columns:
-            return pd.Series(np.nan, index=cells.index, dtype="float64")
-
-        work = cells[["duplicate_ratio_cell", "n_unique_triples_total", "in_cross_pair"]].copy()
-        dup_bins = right_open_bins(pd.to_numeric(work["duplicate_ratio_cell"], errors="coerce").clip(0.0, 1.0), DUP_RATIO_BINS)
-        uniq_bins = right_open_bins(pd.to_numeric(work["n_unique_triples_total"], errors="coerce").clip(lower=1), N_UNIQUE_TRIPLES_BINS)
-        work["dup_bin_lo"] = dup_bins["lo"]
-        work["dup_bin_hi"] = dup_bins["hi"]
-        work["n_unique_lo"] = uniq_bins["lo"]
-        work["n_unique_hi"] = uniq_bins["hi"]
-        work["pair_label"] = slice_key
-        work["__has_pair"] = work["in_cross_pair"].fillna("").astype(str).str.split("|").apply(lambda vals: slice_key in vals)
-
-        key_cols = ["pair_label", "dup_bin_lo", "dup_bin_hi", "n_unique_lo", "n_unique_hi"]
-        missing = [key for key in key_cols if key not in self.source_pair.columns]
-        if missing:
-            raise ValueError(f"by_source_pair calibration missing join keys: {missing}")
-        lookup = self.source_pair[key_cols + [col]].copy().rename(columns={col: "__slice_value"})
-        merged = work.reset_index(names="__idx").merge(lookup, on=key_cols, how="left")
-        out = merged.set_index("__idx")["__slice_value"].reindex(cells.index)
-        out = out.where(work["__has_pair"], np.nan)
-        return out
-
-    @staticmethod
-    def _source_pair_column(slice_field: str) -> str | None:
-        if slice_field in {"abs_residual_p95", "cross_branch_abs_residual_p95", "cross_branch_abs_residual_max_p95"}:
-            return "abs_residual_p95"
-        if slice_field in {"abs_residual_p99", "cross_branch_abs_residual_p99"}:
-            return "abs_residual_p99"
-        if slice_field == "rmse":
-            return "rmse"
-        return None
-
-
-class EvalContext:
-    def __init__(self, cells: pd.DataFrame, tables: SliceTables, rule: Rule):
-        self.cells = cells
-        self.tables = tables
-        self.rule = rule
-        self.cache: dict[tuple[str, str, str], pd.Series] = {}
-        self.tables.prepare_lat_depth_for_within_or_cross()
-
-    def lookup_slice(self, slice_key: str, slice_field: str) -> pd.Series:
-        cache_key = (self.rule.slice_lookup_table, slice_key, slice_field)
-        if cache_key in self.cache:
-            return self.cache[cache_key]
-        if self.rule.slice_lookup_table == "none":
-            out = pd.Series(np.nan, index=self.cells.index, dtype="float64")
-        elif self.rule.slice_lookup_table == "by_lat_depth":
-            out = self.tables.lookup_lat_depth(self.cells, slice_key, slice_field)
-        elif self.rule.slice_lookup_table == "by_source_pair":
-            out = self.tables.lookup_source_pair(self.cells, slice_key, slice_field)
-        else:
-            raise ValueError(f"unsupported slice_lookup_table {self.rule.slice_lookup_table!r}")
-        self.cache[cache_key] = out
-        return out
 
 
 # ---------------------------------------------------------------------------
@@ -819,7 +258,7 @@ def read_branch_cells(branch: str, run_label: str, logger: logging.Logger) -> pd
     columns = [col for col in REQUIRED_CELL_COLUMNS + OPTIONAL_CELL_COLUMNS if col in names]
     df = dataset.to_table(columns=columns).to_pandas()
     if "lat_band_10deg" not in df.columns:
-        df["lat_band_10deg"] = compute_lat_band(df["lat_center"])
+        df["lat_band_10deg"] = compute_lat_band(df["lat_center"], nullable=True)
     df["branch"] = df["branch"].astype(str)
     got = set(df["branch"].dropna().unique().tolist())
     if got != {branch}:
@@ -1099,84 +538,6 @@ def build_summaries(flags: pd.DataFrame) -> dict[str, pd.DataFrame]:
     }
 
 
-def make_report(
-    *,
-    run_label: str,
-    elapsed_s: float,
-    flags: pd.DataFrame,
-    summaries: dict[str, pd.DataFrame],
-    invariant_lines: list[str],
-    paths: dict[str, Path],
-    calibration_dir: Path,
-    cross_overlap_cells: Path,
-) -> str:
-    lines: list[str] = []
-    lines.append("# NCEI Step 06B — Cell Quality Flags Report")
-    lines.append("")
-    lines.append(f"Generated: {datetime.now(timezone.utc).isoformat()}")
-    lines.append(f"Run label: `{run_label}`")
-    lines.append(f"Policy enforce version: `{POLICY_ENFORCE_VERSION}`")
-    lines.append(f"Elapsed: {elapsed_s:.1f}s")
-    lines.append("")
-    lines.append("The `quality-policy` command writes a quality sidecar for the Step 04B branch cells.")
-    if run_label != "full":
-        lines.append("")
-        lines.append("> Sample/test100 note: row counts and distributions reflect a stratified subset of each branch, not the full production population.")
-    lines.append("")
-
-    lines.append("## 1. Row counts")
-    lines.append("")
-    row_counts = flags.groupby("branch").size().reset_index(name="n_rows")
-    lines.extend(markdown_table(row_counts, max_rows=40))
-
-    lines.append("## 2. Rule match distribution")
-    lines.append("")
-    lines.extend(markdown_table(summaries["summary_rule"], max_rows=60))
-
-    lines.append("## 3. Per-branch tier/use distribution")
-    lines.append("")
-    lines.extend(markdown_table(summaries["summary_branch"], max_rows=80))
-
-    lines.append("## 4. Evidence-class distribution")
-    lines.append("")
-    lines.extend(markdown_table(summaries["summary_evidence"], max_rows=80))
-
-    lines.append("## 5. Invariant checks")
-    lines.append("")
-    for item in invariant_lines:
-        lines.append(f"- {item}")
-    lines.append("")
-
-    lines.append("## 6. Spot checks")
-    lines.append("")
-    spot_rows = []
-    for branch in BRANCHES:
-        sub = flags[flags["branch"] == branch]
-        if not sub.empty:
-            row = sub.iloc[0]
-            spot_rows.append({"branch": branch, "cell_id": row["cell_id"], "rule_id": row["matched_rule_id"], "weight": row["validation_weight"]})
-    lines.extend(markdown_table(pd.DataFrame(spot_rows), max_rows=40))
-
-    lines.append("## 7. Output paths")
-    lines.append("")
-    out_rows = [
-        {"kind": key, "path": str(path.relative_to(REPO_ROOT))}
-        for key, path in paths.items()
-        if key not in {"out_dir", "log"}
-    ]
-    lines.extend(markdown_table(pd.DataFrame(out_rows), max_rows=20))
-
-    lines.append("## 8. Cross-links")
-    lines.append("")
-    lines.append("- Spec: `.trellis/spec/backend/pipeline-design-decisions.md` §13 (data layers) / §14 (branch labels) / §15 (Step 05B cross-branch overlap) / §16 (Step 06 prerequisites) / §17 (Step 06A quality policy calibration).")
-    lines.append(f"- Enforced rules: `{RULES_PATH}`.")
-    lines.append("- Semantic lock report: `ncei/docs/step06b_semantic_lock_report.md` (Step 06B implementation contract — §1.2 filter grammar, §1.3 invariant rule, §1.4 AUV Sentry handling).")
-    lines.append(f"- Frozen calibration tables: `{calibration_dir}`.")
-    lines.append(f"- Cross-branch overlap evidence: `{cross_overlap_cells}`.")
-    lines.append("")
-    return "\n".join(lines)
-
-
 def tsv_subset(flags: pd.DataFrame, run_label: str) -> pd.DataFrame:
     if run_label != "full":
         return flags
@@ -1237,6 +598,7 @@ def run_policy(args: argparse.Namespace, cross_overlap_cells: Path) -> int:
             run_label=args.run_label, elapsed_s=elapsed_s, flags=flags, summaries=summaries,
             invariant_lines=invariant_lines, paths=paths, calibration_dir=args.calibration_dir,
             cross_overlap_cells=cross_overlap_cells,
+            policy_enforce_version=POLICY_ENFORCE_VERSION, repo_root=REPO_ROOT, rules_path=RULES_PATH,
         )
 
         atomic_write_parquet(flags, paths["flags_parquet"])

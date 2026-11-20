@@ -2,7 +2,10 @@
 
 import argparse
 import importlib.util
+import os
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -53,6 +56,19 @@ def trackline(stage, sample):
         mtimes = [path.stat().st_mtime_ns for path in products]
         driver.run("mgd77t-netcdf", "--inventory", inventory, "--output-root", batch, "--verify-only")
         assert mtimes == [path.stat().st_mtime_ns for path in products]
+    elif sample == "quality" and (REPO / "ncei/trackline/source_overlap.py").exists():
+        within = driver.mod("source_overlap")
+        between = driver.mod("branch_overlap")
+        policy = driver.mod("quality_policy")
+        driver.dirs(within, "quality-policy", "DERIVED_DIR")
+        driver.dirs(between, "quality-policy", "DERIVED_DIR")
+        driver.dirs(policy, "quality-policy", "DERIVED_DIR")
+        for folder in ("singlebeam", "multibeam", "regional_mrar"):
+            link = within.DERIVED_DIR / folder / "cells_1min"
+            link.parent.mkdir(exist_ok=True)
+            if not link.exists():
+                link.symlink_to(driver.D / folder / "cells_1min", target_is_directory=True)
+        driver.run("quality-policy", "--overwrite")
     else:
         getattr(driver, sample)()
 
@@ -84,6 +100,17 @@ def main():
     parser.add_argument("chain", choices=("trackline", "jamstec"))
     parser.add_argument("sample")
     args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.stage):
+        parser.error("stage must be a single comparison directory name")
+    if args.stage == "baseline":
+        paths = ("ncei/trackline", "jamstec/multibeam", "_common/singlebeam_bias.py", "_common/script_utils.py")
+        result = subprocess.run(["git", "diff", "--quiet", "841843e", "--", *paths])
+        if result.returncode and REPO != SOURCE:
+            driver = Path(__file__).resolve()
+            os.chdir(SOURCE)
+            os.execv(sys.executable, [sys.executable, str(driver), *sys.argv[1:]])
+        if result.returncode:
+            parser.error("baseline package sources differ from 841843e; use a checkout of 841843e")
     sys.path.insert(0, str(REPO))
     globals()[args.chain](args.stage, args.sample)
 

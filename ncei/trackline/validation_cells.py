@@ -22,11 +22,12 @@ Run from repo root (/mnt/data2/00-Data/ship):
 
 from __future__ import annotations
 
-import argparse
 import logging
+
+import argparse
 import os
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -39,11 +40,21 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 ROOT_DIR = SCRIPT_DIR.parent          # ncei/
 REPO_ROOT = ROOT_DIR.parent           # ship/
 
+from _common.cells import compute_lat_band
 from .quality_inputs import branch_cells_dir, read_parquet_schema
 from .run_labels import suffix_for_run
 
 from _common.file_io import atomic_write_parquet, atomic_write_text
-from _common.script_utils import markdown_table, ensure_columns, setup_logging
+from _common.script_utils import setup_logging
+from .validation_cells_report import make_report
+from .validation_products import (
+    annotate_mrar_parallel,
+    annotate_sb_precedence_for_catalog,
+    build_catalog,
+    build_expanded_primary,
+    build_strict_primary,
+    core_frame,
+)
 
 DERIVED_DIR = ROOT_DIR / "derived"
 DOCS_DIR = ROOT_DIR / "docs"
@@ -168,49 +179,12 @@ NCEI_REQUIRED_FLAG_COLUMNS = [
     "source_risk_class",
 ]
 
-CORE_COLUMNS = [
-    "cell_id",
-    "lon_bin",
-    "lat_bin",
-    "lon_center",
-    "lat_center",
-    "lat_band_10deg",
-    "source_provider",
-    "branch",
-    "branch_role",
-    "representative_depth_m",
-    "validation_weight",
-    "quality_tier",
-    "evidence_class",
-    "auv_sentry_flag",
-    "source_risk_class",
-    "n_unique_triples_total",
-    "n_points_pass_total",
-    "n_track_cells",
-    "duplicate_ratio_cell",
-    "n_tracks",
-    "manual_review_any",
-    "low_evidence_flag",
-    "n_cross_branch_overlap",
-    "depth_bin",
-    "sensitivity_only_flag",
-    "precedence_resolution",
-    "final_primary_source",
-    "source_dataset",
-    "dominant_file_id",
-    "enforced_rules_version",
-    "merge_version",
-    "validation_product_version",
-]
-EXPANDED_EXTRA_COLUMNS = ["expanded_fill"]
-CATALOG_EXTRA_COLUMNS = ["product_label", "product_membership"]
 
 # Step 07A's catalog estimate includes one extra membership row for NCEI
 # singlebeam cells that survive into expanded_primary_ship_cells. Product 2 as
 # a whole is not duplicated in the catalog: only the sb fill membership is
 # materialized so the catalog matches the locked Step 07A headline count while
 # avoiding duplicate JAMSTEC/NCEI-mb primary rows.
-INCLUDE_EXPANDED_SB_MEMBERSHIP_IN_CATALOG = True
 
 
 # ---------------------------------------------------------------------------
@@ -267,12 +241,6 @@ def write_hive_dataset(df: pd.DataFrame, target: Path, partition_cols: list[str]
 # ---------------------------------------------------------------------------
 # Generic helpers
 # ---------------------------------------------------------------------------
-def compute_lat_band(lat_center: pd.Series) -> pd.Series:
-    values = np.floor(pd.to_numeric(lat_center, errors="coerce").astype(float) / 10.0) * 10.0
-    values = values.clip(-90, 80)
-    return values.astype("Int64")
-
-
 def schema_names(path: Path) -> set[str]:
     if path.is_dir():
         return set(ds.dataset(str(path), format="parquet", partitioning="hive").schema.names)
@@ -318,42 +286,6 @@ def sample_by_lat_band(df: pd.DataFrame, label: str, run_label: str) -> pd.DataF
     return sampled.reset_index(drop=True)
 
 
-def normalize_common_dtypes(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    int_cols = [
-        "lon_bin",
-        "lat_bin",
-        "lat_band_10deg",
-        "n_unique_triples_total",
-        "n_points_pass_total",
-        "n_track_cells",
-        "n_tracks",
-        "n_cross_branch_overlap",
-        "depth_bin",
-    ]
-    bool_cols = [
-        "auv_sentry_flag",
-        "manual_review_any",
-        "low_evidence_flag",
-        "sensitivity_only_flag",
-        "expanded_fill",
-    ]
-    float_cols = ["lon_center", "lat_center", "representative_depth_m", "validation_weight", "duplicate_ratio_cell"]
-    for col in int_cols:
-        if col in out.columns:
-            out[col] = pd.to_numeric(out[col], errors="coerce").astype("Int64")
-    for col in bool_cols:
-        if col in out.columns:
-            out[col] = out[col].where(out[col].notna(), False).astype(bool)
-    for col in float_cols:
-        if col in out.columns:
-            out[col] = pd.to_numeric(out[col], errors="coerce")
-    str_cols = [c for c in out.columns if c not in set(int_cols + bool_cols + float_cols)]
-    for col in str_cols:
-        out[col] = out[col].fillna("").astype(str)
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Input loaders and harmonization
 # ---------------------------------------------------------------------------
@@ -362,7 +294,7 @@ def load_ncei_branch(branch: str, run_label: str, logger: logging.Logger) -> pd.
     flags = read_parquet_dataset(QUALITY_FLAGS_PATH, NCEI_FLAG_COLUMNS, NCEI_REQUIRED_FLAG_COLUMNS, filters=flag_filter)
     cells = read_parquet_dataset(branch_cells_dir(branch, DERIVED_DIR), NCEI_CELL_COLUMNS, NCEI_REQUIRED_CELL_COLUMNS)
     if "lat_band_10deg" not in cells.columns:
-        cells["lat_band_10deg"] = compute_lat_band(cells["lat_center"])
+        cells["lat_band_10deg"] = compute_lat_band(cells["lat_center"], nullable=True)
     if "lat_band_10deg" not in flags.columns:
         flags = flags.merge(cells[["branch", "cell_id", "lat_band_10deg"]], on=["branch", "cell_id"], how="left")
 
@@ -465,7 +397,7 @@ def load_jamstec_primary(run_label: str, logger: logging.Logger) -> pd.DataFrame
     out["lat_bin"] = pd.to_numeric(raw["lat_bin"], errors="coerce").astype("int64")
     out["lon_center"] = pd.to_numeric(raw["lon_center"], errors="coerce")
     out["lat_center"] = pd.to_numeric(raw["lat_center"], errors="coerce")
-    out["lat_band_10deg"] = compute_lat_band(out["lat_center"])
+    out["lat_band_10deg"] = compute_lat_band(out["lat_center"], nullable=True)
     out["source_provider"] = "jamstec"
     out["branch"] = "jamstec_mb"
     out["branch_role"] = "multibeam_primary"
@@ -506,129 +438,6 @@ def load_jamstec_primary(run_label: str, logger: logging.Logger) -> pd.DataFrame
 # ---------------------------------------------------------------------------
 # Product construction
 # ---------------------------------------------------------------------------
-def core_frame(df: pd.DataFrame, extra_cols: Sequence[str] = ()) -> pd.DataFrame:
-    return normalize_common_dtypes(ensure_columns(df, [*CORE_COLUMNS, *extra_cols]))
-
-
-def build_strict_primary(jamstec: pd.DataFrame, ncei_mb: pd.DataFrame) -> pd.DataFrame:
-    mb_primary = ncei_mb[ncei_mb["use_for_primary_validation"].fillna(False).astype(bool)].copy()
-    jam = jamstec.copy()
-    overlap = set(jam["cell_id"]) & set(mb_primary["cell_id"])
-    if overlap:
-        raise AssertionError(
-            "JAMSTEC × NCEI mb primary cell overlap is non-zero "
-            f"({len(overlap):,}); precedence requires human re-confirmation"
-        )
-    out = pd.concat([jam, mb_primary], ignore_index=True, copy=False)
-    out["final_primary_source"] = out["source_provider"]
-    out["precedence_resolution"] = ""
-    return core_frame(out)
-
-
-def build_expanded_primary(strict_primary: pd.DataFrame, singlebeam: pd.DataFrame) -> pd.DataFrame:
-    sb_primary = singlebeam[singlebeam["use_for_primary_validation"].fillna(False).astype(bool)].copy()
-    strict_ids = set(strict_primary["cell_id"])
-    strict_provider_by_cell = strict_primary.set_index("cell_id")["source_provider"].to_dict()
-
-    # Label strict rows that win over NCEI singlebeam candidates.
-    out_base = strict_primary.copy()
-    sb_ids = set(sb_primary["cell_id"])
-    strict_conflict = out_base["cell_id"].isin(sb_ids)
-    out_base["precedence_resolution"] = ""
-    out_base.loc[strict_conflict & out_base["source_provider"].eq("jamstec"), "precedence_resolution"] = "jamstec_over_sb"
-    out_base.loc[strict_conflict & out_base["source_provider"].eq("ncei_multibeam"), "precedence_resolution"] = "ncei_mb_over_sb"
-    out_base["expanded_fill"] = False
-    out_base["final_primary_source"] = out_base["source_provider"]
-
-    sb_fill = sb_primary[~sb_primary["cell_id"].isin(strict_ids)].copy()
-    sb_fill["expanded_fill"] = True
-    sb_fill["precedence_resolution"] = ""
-    sb_fill["final_primary_source"] = "ncei_singlebeam"
-
-    # Defensive annotation used later by the catalog for sb rows that lose.
-    sb_primary["_precedence_loser"] = sb_primary["cell_id"].map(
-        lambda c: "superseded_by_jamstec" if strict_provider_by_cell.get(c) == "jamstec" else (
-            "superseded_by_ncei_mb" if strict_provider_by_cell.get(c) == "ncei_multibeam" else ""
-        )
-    )
-
-    expanded = pd.concat([out_base, sb_fill], ignore_index=True, copy=False)
-    expanded = core_frame(expanded, EXPANDED_EXTRA_COLUMNS)
-    duplicate_count = int(expanded["cell_id"].duplicated().sum())
-    if duplicate_count:
-        raise AssertionError(f"expanded_primary_ship_cells has duplicate cell_id rows: {duplicate_count:,}")
-    return expanded
-
-
-def annotate_sb_precedence_for_catalog(singlebeam: pd.DataFrame, expanded: pd.DataFrame, strict_primary: pd.DataFrame) -> pd.DataFrame:
-    out = singlebeam.copy()
-    expanded_provider = expanded.set_index("cell_id")["source_provider"].to_dict()
-    strict_provider = strict_primary.set_index("cell_id")["source_provider"].to_dict()
-
-    def final_source(cell_id: str) -> str:
-        provider = expanded_provider.get(cell_id, "")
-        return "ncei_singlebeam" if provider == "ncei_singlebeam" else provider
-
-    def resolution(cell_id: str) -> str:
-        provider = strict_provider.get(cell_id, "")
-        if provider == "jamstec":
-            return "superseded_by_jamstec"
-        if provider == "ncei_multibeam":
-            return "superseded_by_ncei_mb"
-        return ""
-
-    out["final_primary_source"] = out["cell_id"].map(final_source).fillna("")
-    out["precedence_resolution"] = out["cell_id"].map(resolution).fillna("")
-    return out
-
-
-def annotate_mrar_parallel(mrar: pd.DataFrame, expanded: pd.DataFrame) -> pd.DataFrame:
-    out = mrar.copy()
-    winners = expanded.set_index("cell_id")["source_provider"].to_dict()
-
-    def parallel_label(cell_id: str) -> str:
-        provider = winners.get(cell_id, "")
-        if provider == "jamstec":
-            return "primary_jamstec_regional_mrar_parallel"
-        if provider == "ncei_multibeam":
-            return "primary_mb_regional_mrar_parallel"
-        if provider == "ncei_singlebeam":
-            return "primary_sb_regional_mrar_parallel"
-        return ""
-
-    out["precedence_resolution"] = out["cell_id"].map(parallel_label).fillna("")
-    out["final_primary_source"] = ""
-    return out
-
-
-def build_catalog(
-    strict_primary: pd.DataFrame,
-    expanded: pd.DataFrame,
-    supplementary: pd.DataFrame,
-    regional: pd.DataFrame,
-) -> pd.DataFrame:
-    strict = strict_primary.copy()
-    strict["product_label"] = "strict_primary_multibeam"
-    strict["product_membership"] = "strict_primary_multibeam"
-    strict["final_primary_source"] = strict["source_provider"]
-
-    supp = supplementary.copy()
-    supp["product_label"] = "supplementary_singlebeam"
-    supp["product_membership"] = "supplementary_singlebeam"
-
-    reg = regional.copy()
-    reg["product_label"] = "regional_mrar_experiment"
-    reg["product_membership"] = "regional_mrar_experiment"
-
-    frames = [strict, supp, reg]
-    if INCLUDE_EXPANDED_SB_MEMBERSHIP_IN_CATALOG:
-        expanded_sb = expanded[expanded["source_provider"].eq("ncei_singlebeam")].copy()
-        expanded_sb["product_label"] = "supplementary_singlebeam"
-        expanded_sb["product_membership"] = "expanded_primary_ship"
-        frames.append(expanded_sb)
-
-    out = pd.concat(frames, ignore_index=True, copy=False)
-    return core_frame(out, CATALOG_EXTRA_COLUMNS)
 
 
 # ---------------------------------------------------------------------------
@@ -694,130 +503,6 @@ def run_assertions(
         raise AssertionError(f"expanded_primary conflict resolution failed: {dupes:,} duplicate cell_ids")
     lines.append("PASS: expanded_primary has unique cell_id rows after precedence resolution")
     return lines
-
-
-def value_counts_table(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
-    if df.empty:
-        return pd.DataFrame(columns=cols + ["n_rows"])
-    return df.groupby(cols, dropna=False).size().reset_index(name="n_rows").sort_values(cols)
-
-
-def product_summary(label: str, df: pd.DataFrame) -> pd.DataFrame:
-    if df.empty:
-        return pd.DataFrame([{"product": label, "n_rows": 0}])
-    return pd.DataFrame([
-        {
-            "product": label,
-            "n_rows": len(df),
-            "n_cell_ids": df["cell_id"].nunique(),
-            "min_weight": pd.to_numeric(df["validation_weight"], errors="coerce").min(),
-            "max_weight": pd.to_numeric(df["validation_weight"], errors="coerce").max(),
-            "n_auv_sentry": int(df["auv_sentry_flag"].sum()) if "auv_sentry_flag" in df else 0,
-        }
-    ])
-
-
-def make_report(
-    *,
-    run_label: str,
-    elapsed_s: float,
-    strict_primary: pd.DataFrame,
-    expanded: pd.DataFrame,
-    supplementary: pd.DataFrame,
-    regional: pd.DataFrame,
-    catalog: pd.DataFrame,
-    assertion_lines: list[str],
-    paths: dict[str, Path],
-) -> str:
-    products = {
-        "strict_primary_multibeam_cells": strict_primary,
-        "expanded_primary_ship_cells": expanded,
-        "supplementary_singlebeam_cells": supplementary,
-        "regional_mrar_experiment_cells": regional,
-        "validation_cell_catalog": catalog,
-    }
-    lines: list[str] = []
-    lines.append("# NCEI Step 07B — Validation Cells Report")
-    lines.append("")
-    lines.append(f"Generated: {datetime.now(timezone.utc).isoformat()}")
-    lines.append(f"Run label: `{run_label}`")
-    lines.append(f"Validation product version: `{VALIDATION_PRODUCT_VERSION}`")
-    lines.append(f"Elapsed: {elapsed_s:.1f}s")
-    lines.append("")
-    lines.append("This report is generated at runtime by `ncei/trackline/validation_cells.py`. The stage builds validation products only; it does not mutate Step 04B cells, Step 06B quality flags, or JAMSTEC inputs.")
-    if run_label != "full":
-        lines.append("")
-        lines.append("> Sample/test100 note: row counts reflect stratified input subsets. Full-run expected-count assertions are reported as skipped in non-full modes.")
-    lines.append("")
-
-    lines.append("## 1. Per-product row count summary")
-    lines.append("")
-    summary = pd.concat([product_summary(label, df) for label, df in products.items()], ignore_index=True)
-    lines.extend(markdown_table(summary, max_rows=60))
-
-    lines.append("## 2. Tier distribution + source provider mix")
-    lines.append("")
-    for label, df in products.items():
-        lines.append(f"### {label}")
-        lines.append("")
-        lines.extend(markdown_table(value_counts_table(df, ["source_provider", "quality_tier"]), max_rows=80))
-
-    lines.append("## 3. Conflict resolution outcome")
-    lines.append("")
-    lines.extend(markdown_table(value_counts_table(expanded, ["source_provider", "precedence_resolution", "expanded_fill"]), max_rows=80))
-
-    lines.append("## 4. Runtime assertions")
-    lines.append("")
-    for item in assertion_lines:
-        lines.append(f"- {item}")
-    lines.append("")
-
-    lines.append("## 5. AUV Sentry retention summary")
-    lines.append("")
-    sentry_rows = []
-    for label, df in products.items():
-        sentry_rows.append({"product": label, "n_auv_sentry": int(df["auv_sentry_flag"].sum()) if "auv_sentry_flag" in df else 0})
-    lines.extend(markdown_table(pd.DataFrame(sentry_rows), max_rows=60))
-
-    lines.append("## 6. Weight-scale comparison")
-    lines.append("")
-    weight_rows = []
-    for label, df in products.items():
-        for provider, sub in df.groupby("source_provider", dropna=False):
-            w = pd.to_numeric(sub["validation_weight"], errors="coerce")
-            weight_rows.append(
-                {
-                    "product": label,
-                    "source_provider": provider,
-                    "n_rows": len(sub),
-                    "min_weight": w.min(),
-                    "median_weight": w.median(),
-                    "max_weight": w.max(),
-                    "unique_weights_sample": ",".join(map(str, sorted(w.dropna().unique())[:12])),
-                }
-            )
-    lines.extend(markdown_table(pd.DataFrame(weight_rows), max_rows=100))
-    lines.append("Weights are preserved verbatim: NCEI Step 06B weights remain on the [0.1, 0.95] policy scale and JAMSTEC legacy A/B/C weights remain {0.4, 0.7, 1.0}. They are intentionally NOT rescaled.")
-    lines.append("")
-
-    lines.append("## 7. Cross-links")
-    lines.append("")
-    lines.append("- Spec: `.trellis/spec/backend/pipeline-design-decisions.md` §13–§18.")
-    lines.append("- Step 07A preflight: `ncei/docs/step07a_validation_cell_preflight_report.md`.")
-    lines.append("- Step 06B report: `ncei/docs/step06b_cell_quality_flags_report.md`.")
-    lines.append("- Step 05B audit: `ncei/docs/step05b_cross_branch_overlap_audit_report.md`.")
-    lines.append("")
-
-    lines.append("## 8. Step 11 GEBCO/ETOPO/SRTM15/SWOT recommendation")
-    lines.append("")
-    lines.append("Use `expanded_primary_ship_cells` as the default one-row-per-cell ship-truth input for Step 11. It applies the locked source precedence (JAMSTEC mb > NCEI mb > NCEI singlebeam fill) while keeping source provenance and original weights. Use `strict_primary_multibeam_cells` for a multibeam-only baseline, `supplementary_singlebeam_cells` for coverage sensitivity, `regional_mrar_experiment_cells` only for regional experiments, and `validation_cell_catalog` for audit / sensitivity analyses of precedence-loser rows and product memberships.")
-    lines.append("")
-
-    lines.append("## 9. Output paths")
-    lines.append("")
-    out_rows = [{"kind": k, "path": str(p.relative_to(REPO_ROOT))} for k, p in paths.items() if k not in {"root", "log"}]
-    lines.extend(markdown_table(pd.DataFrame(out_rows), max_rows=20))
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -899,6 +584,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             catalog=catalog,
             assertion_lines=assertion_lines,
             paths=paths,
+            repo_root=REPO_ROOT, validation_product_version=VALIDATION_PRODUCT_VERSION,
         )
 
         atomic_write_parquet(strict_primary, paths["strict_primary"])
