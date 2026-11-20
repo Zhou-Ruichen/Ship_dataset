@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 from pathlib import Path
 
@@ -98,9 +99,16 @@ def run(args: argparse.Namespace) -> int:
             config[name] = override
         if type(config[name]) is not int or config[name] < 1:
             raise ValueError(f"{name} must be a positive integer")
+    use_cell_iqr = config["tvu"].get("use_cell_iqr", False)
+    if not isinstance(use_cell_iqr, bool):
+        raise ValueError("tvu.use_cell_iqr must be a boolean")
+    if use_cell_iqr:
+        multiplier = config["tvu"]["spread_difference_multiplier"]
+        if not math.isfinite(multiplier) or multiplier <= 0:
+            raise ValueError("tvu.spread_difference_multiplier must be positive and finite")
 
     file_cells = args.unit == "file"
-    cells, units, cruise_names = qc_products.read_swath(root, file_cells=file_cells)
+    cells, units, cruise_names = qc_products.read_swath(root, file_cells=file_cells, include_cell_iqr=use_cell_iqr)
     units = qc_products.add_source_metadata(root, units, file_cells=file_cells)
     jamstec = qc_products.read_jamstec(reference_path)
     print(f"{args.unit}: {len(units):,} units; {len(cells):,} {args.unit}-cell rows", flush=True)

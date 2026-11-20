@@ -297,7 +297,19 @@ separately. No global bathymetry model is read.
 
 `config/cross_cruise_qc.json` sets both policies and the tier definitions.
 Use `--config`, `--min-other-groups`, or `--max-rounds` for a separate
-comparison. In files with cell ping times, join overlapping inconsistent
+comparison. `tvu.use_cell_iqr` defaults to `false` for the TVU-only rule.
+Set it to `true` to compare against
+`k × sqrt(2 × TVU(d)² + σ_own² + σ_ref²)`, with
+`k = tvu.spread_difference_multiplier` (default `2`) and `σ = IQR / 1.349`.
+The reference spread is the median of the other cruise spreads, excluding
+the target cruise. In file mode each reference cruise spread is the median
+of its active file spreads; in cruise mode use the stored cruise-cell IQR.
+Missing IQRs, including in the JAMSTEC reference, contribute zero. The
+systematic-bias limit is `sqrt(TVU(median reference depth)² + median(σ_own² + σ_ref²))`
+over the comparable cells. The evidence tables record the spreads and
+effective limits. The JAMSTEC fixed-threshold action is unchanged.
+
+In files with cell ping times, join overlapping inconsistent
 ping intervals. A gap greater than 120 s, or an unflagged or unsupported
 cell whose first ping falls between intervals, starts another segment.
 Cruise products and file products without cell times use eight-connected

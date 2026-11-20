@@ -33,13 +33,13 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         evidence = pd.DataFrame({
             "loo_n_overlap": [20, 19, 20, 20, 50, 50, 1, 0, 20, 20],
             "loo_median_m": [1.0, 0.0, 24.0, 23.0, -500.0, -50.0, 20.0, np.nan, 1.0, 1.0],
-            "loo_tvu_at_reference_median_m": 23.0,
+            "loo_bias_limit_m": 23.0,
             "loo_inconsistent_fraction": [0.5, 0.5, 0.0, 0.05, 0.0, 0.0, 1.0, np.nan, 0.05, 0.049],
             "max_inconsistent_segment_cells": [2, 2, 0, 3, 0, 0, 1, 0, 2, 3],
             "loo_rmse_m": [60, 60, 60, 60, 500, 510, 500, np.nan, 60, 60],
             "jamstec_n_overlap": [0, 0, 0, 0, 0, 0, 0, 20, 0, 0],
             "jamstec_median_m": [np.nan] * 7 + [24.0, np.nan, np.nan],
-            "jamstec_tvu_at_reference_median_m": 23.0,
+            "jamstec_bias_limit_m": 23.0,
         })
         actions = qc_evidence.evaluate_rules(evidence, self.config)
         self.assertEqual(actions.tvu_action.tolist(),
@@ -48,6 +48,31 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
                          ["keep", "keep", "keep", "keep", "exclude", "review", "high_variance_review", "keep", "keep", "keep"])
         self.assertEqual(actions.at[3, "tvu_reason"], "inconsistent_cells_clustered")
         self.assertEqual(actions.at[7, "tvu_reason"], "systematic_bias_jamstec_evidence_only")
+
+    def test_cell_iqr_uses_equal_cruise_spread_and_preserves_tvu_without_iqr(self):
+        cells = pd.DataFrame({
+            "unit": [0, 1, 2, 3, 4, 5], "cruise": [0, 0, 1, 1, 1, 2], "cell": 1,
+            "depth_m": [110.0, 100.0, 100.0, 100.0, 100.0, 100.0], "n_points": 100,
+            "iqr_depth_m": np.array([2.0, 90.0, 1.0, 3.0, 5.0, 5.0]) * qc_evidence.NORMAL_IQR,
+        })
+        jamstec = pd.DataFrame({"cell": [1], "jamstec_reference_m": [100.0]})
+        tvu = self.config["tvu"]
+        iqr = {**tvu, "use_cell_iqr": True}
+        plain = qc_evidence.depth_evidence(cells, jamstec, tvu, 2, file_cells=True)
+        extended = qc_evidence.depth_evidence(cells, jamstec, iqr, 2, file_cells=True)
+        cell = extended.loc[0]
+        depth_tvu = qc_evidence.tvu(100, tvu)
+        self.assertTrue(plain.loc[0, "loo_inconsistent"])
+        self.assertFalse(cell.loo_inconsistent)
+        self.assertEqual(cell.loo_reference_sigma_m, 4.0)
+        self.assertEqual(cell.own_sigma_m, 2.0)
+        self.assertEqual(cell.jamstec_reference_sigma_m, 0.0)
+        self.assertAlmostEqual(cell.loo_limit_m, 2 * np.sqrt(2 * depth_tvu ** 2 + 20))
+        summary = qc_evidence.summarize_reference(extended, "loo", iqr).loc[0]
+        self.assertAlmostEqual(summary.loo_bias_limit_m, np.sqrt(depth_tvu ** 2 + 20))
+        missing = qc_evidence.depth_evidence(cells.assign(iqr_depth_m=np.nan), jamstec, iqr, 2, file_cells=True)
+        np.testing.assert_allclose(missing.loo_limit_m, plain.loo_limit_m)
+        np.testing.assert_array_equal(missing.loo_inconsistent, plain.loo_inconsistent)
 
     def test_exclusion_rounds_recompute_and_stop_when_stable_or_capped(self):
         cells = pd.DataFrame({

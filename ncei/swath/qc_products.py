@@ -36,7 +36,8 @@ def read_jamstec(path: Path) -> pd.DataFrame:
     return pd.DataFrame({"cell": cell_keys(frame), "jamstec_reference_m": frame.ship_depth_m})
 
 
-def read_swath(root: Path, *, file_cells: bool) -> tuple[pd.DataFrame, pd.DataFrame, pd.Index]:
+def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
+               ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Index]:
     directory = root / ("file_cells_1min" if file_cells else "cells_1min")
     cruise_sources = sorted(directory.iterdir())
     cruise_names, units, cruises = [], [], []
@@ -56,8 +57,10 @@ def read_swath(root: Path, *, file_cells: bool) -> tuple[pd.DataFrame, pd.DataFr
             with pq.ParquetFile(path) as parquet:
                 if not parquet.metadata.num_rows:
                     continue
-                time_cols = PING_TIME_COLUMNS if file_cells and set(PING_TIME_COLUMNS) <= set(parquet.schema.names) else []
-                frame = parquet.read(columns=[*required, *time_cols]).to_pandas()
+                schema = set(parquet.schema.names)
+                time_cols = PING_TIME_COLUMNS if file_cells and set(PING_TIME_COLUMNS) <= schema else []
+                spread_cols = ["iqr_depth_m"] if include_cell_iqr and "iqr_depth_m" in schema else []
+                frame = parquet.read(columns=[*required, *time_cols, *spread_cols]).to_pandas()
             keys = cell_keys(frame)
             physical = np.isfinite(frame.median_depth_m) & frame.median_depth_m.gt(0) & frame.n_points_pass.gt(0)
             bins = frame.lon_bin.between(0, 21_599) & frame.lat_bin.between(0, 10_800)
@@ -74,6 +77,11 @@ def read_swath(root: Path, *, file_cells: bool) -> tuple[pd.DataFrame, pd.DataFr
                 product[time_cols] = frame[time_cols].astype("Int64")
                 if product[time_cols[0]].gt(product[time_cols[1]]).any():
                     raise ValueError(f"Reversed ping interval in {path}")
+            if include_cell_iqr:
+                iqr = frame["iqr_depth_m"] if spread_cols else np.nan
+                if spread_cols and not (iqr.isna() | (np.isfinite(iqr) & iqr.ge(0))).all():
+                    raise ValueError(f"Expected finite nonnegative cell IQR in {path}")
+                product["iqr_depth_m"] = iqr
             units.append((source.stem if not file_cells else source.name, path.stem, str(path.relative_to(root))))
             parts.append(product)
         if parts:

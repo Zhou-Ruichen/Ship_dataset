@@ -11,23 +11,35 @@ from _common.overlap_residuals import leave_one_group_out_residuals, nmad, resid
 
 from .aggregation import PING_TIME_COLUMNS
 
+NORMAL_IQR = 1.349
 STAT_COLUMNS = (
     "n_overlap", "reference_median_m", "median_m", "mean_m", "std_m", "nmad_m",
     "abs_p95_m", "rmse_m", "slope", "correlation", "tvu_at_reference_median_m",
+    "median_cell_variance_m2", "bias_limit_m",
     "n_inconsistent", "inconsistent_fraction",
 )
 
 
-def cross_cruise_residuals(cells: pd.DataFrame, min_other_groups: int, *, file_cells: bool) -> pd.DataFrame:
+def cross_cruise_residuals(cells: pd.DataFrame, min_other_groups: int, *, file_cells: bool,
+                          include_cell_iqr: bool = False) -> pd.DataFrame:
     """Give each other cruise one cell value, even when it supplies several files."""
-    reference = (cells.groupby(["cell", "cruise"], sort=False, as_index=False)["depth_m"].median()
-                 if file_cells else cells[["cell", "cruise", "depth_m"]])
+    depths = cells[["cell", "cruise", "depth_m"]]
+    if include_cell_iqr:
+        depths = depths.assign(sigma_m=cells["iqr_depth_m"].fillna(0) / NORMAL_IQR if "iqr_depth_m" in cells else 0.0)
+    reference = depths.groupby(["cell", "cruise"], sort=False, as_index=False).median() if file_cells else depths
     reference = reference.loc[reference.cell.duplicated(keep=False)]
-    overlap = cells.loc[cells.cell.isin(reference.cell), ["cell", "cruise", "depth_m"]]
-    return leave_one_group_out_residuals(
+    overlap = depths.loc[depths.cell.isin(reference.cell)]
+    residuals = leave_one_group_out_residuals(
         overlap, "depth_m", "cruise", reference=reference, cell_col="cell",
         min_other_groups=min_other_groups,
     ).rename(columns={"reference_median": "loo_reference_m", "residual": "loo_residual_m"})
+    if include_cell_iqr:
+        spreads = leave_one_group_out_residuals(
+            overlap, "sigma_m", "cruise", reference=reference, cell_col="cell",
+            min_other_groups=min_other_groups,
+        )
+        residuals["loo_reference_sigma_m"] = spreads.reference_median
+    return residuals
 
 
 def tvu(depth, config: dict):
@@ -36,7 +48,8 @@ def tvu(depth, config: dict):
 
 def depth_evidence(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, min_other_groups: int,
                    *, file_cells: bool) -> pd.DataFrame:
-    loo = cross_cruise_residuals(cells, min_other_groups, file_cells=file_cells)
+    use_cell_iqr = config.get("use_cell_iqr", False)
+    loo = cross_cruise_residuals(cells, min_other_groups, file_cells=file_cells, include_cell_iqr=use_cell_iqr)
     independent = residuals_to_cell_reference(
         cells[["cell", "depth_m"]].reset_index(names="row"), jamstec,
         "depth_m", "jamstec_reference_m", cell_cols="cell", how="inner",
@@ -45,8 +58,20 @@ def depth_evidence(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, min
     joined = loo.join(independent, how="outer").drop(columns="n_other_rows")
     overlap = cells.loc[joined.index].join(joined)
     overlap["n_other_groups"] = overlap.n_other_groups.fillna(0).astype("int32")
+    cell_iqr = overlap.get("iqr_depth_m", pd.Series(0.0, index=overlap.index))
+    overlap["own_sigma_m"] = cell_iqr.fillna(0) / NORMAL_IQR if use_cell_iqr else 0.0
     for prefix in ("loo", "jamstec"):
-        overlap[f"{prefix}_limit_m"] = config["difference_multiplier"] * tvu(overlap[f"{prefix}_reference_m"], config)
+        sigma_col = f"{prefix}_reference_sigma_m"
+        depth = overlap[f"{prefix}_reference_m"]
+        if sigma_col not in overlap:
+            overlap[sigma_col] = pd.Series(0.0, index=overlap.index).where(depth.notna())
+        variance = overlap.own_sigma_m ** 2 + overlap[sigma_col] ** 2
+        overlap[f"{prefix}_cell_variance_m2"] = variance
+        depth_tvu = tvu(depth, config)
+        overlap[f"{prefix}_limit_m"] = (
+            config["spread_difference_multiplier"] * np.sqrt(2 * depth_tvu ** 2 + variance)
+            if use_cell_iqr else config["difference_multiplier"] * depth_tvu
+        )
         overlap[f"{prefix}_inconsistent"] = overlap[f"{prefix}_residual_m"].abs() > overlap[f"{prefix}_limit_m"]
     return overlap
 
@@ -54,8 +79,9 @@ def depth_evidence(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, min
 def summarize_reference(overlap: pd.DataFrame, prefix: str, config: dict) -> pd.DataFrame:
     reference = f"{prefix}_reference_m"
     residual = f"{prefix}_residual_m"
+    variance = f"{prefix}_cell_variance_m2"
     comparable = overlap.loc[overlap[residual].notna(), ["unit", "depth_m", reference, residual,
-                                                          f"{prefix}_inconsistent"]].copy()
+                                                          f"{prefix}_inconsistent", variance]].copy()
     comparable["abs_residual"] = comparable[residual].abs()
     grouped = comparable.groupby("unit", sort=False)
     result = grouped.agg(
@@ -63,10 +89,13 @@ def summarize_reference(overlap: pd.DataFrame, prefix: str, config: dict) -> pd.
         median_m=(residual, "median"), mean_m=(residual, "mean"), std_m=(residual, "std"),
         nmad_m=(residual, nmad), rmse_m=(residual, safe_rmse),
         n_inconsistent=(f"{prefix}_inconsistent", "sum"),
+        median_cell_variance_m2=(variance, "median"),
     )
     result["abs_p95_m"] = grouped.abs_residual.quantile(0.95)
     result["inconsistent_fraction"] = result.n_inconsistent / result.n_overlap
     result["tvu_at_reference_median_m"] = tvu(result.reference_median_m, config)
+    result["bias_limit_m"] = (np.hypot(result.tvu_at_reference_median_m, np.sqrt(result.median_cell_variance_m2))
+                              if config.get("use_cell_iqr", False) else result.tvu_at_reference_median_m)
     centered = comparable[[reference, "depth_m"]] - grouped[[reference, "depth_m"]].transform("mean")
     moments = pd.DataFrame({
         "unit": comparable.unit,
@@ -188,14 +217,14 @@ def evaluate_rules(evidence: pd.DataFrame, config: dict) -> pd.DataFrame:
     fraction = result.loo_inconsistent_fraction
     result["tvu_sufficient_overlap"] = sufficient
     result["tvu_exclude_fraction_met"] = fraction.ge(tvu_cfg["exclude_fraction"])
-    result["tvu_systematic_bias"] = sufficient & median.gt(result.loo_tvu_at_reference_median_m)
+    result["tvu_systematic_bias"] = sufficient & median.gt(result.loo_bias_limit_m)
     result["tvu_segment_review"] = (
         fraction.ge(tvu_cfg["review_fraction"]) & fraction.lt(tvu_cfg["exclude_fraction"])
         & result.max_inconsistent_segment_cells.ge(tvu_cfg["min_segment_cells"])
     )
     result["tvu_jamstec_only_review"] = (
         ~sufficient & result.jamstec_n_overlap.ge(tvu_cfg["min_overlap"])
-        & result.jamstec_median_m.abs().gt(result.jamstec_tvu_at_reference_median_m)
+        & result.jamstec_median_m.abs().gt(result.jamstec_bias_limit_m)
     )
     result["jamstec_sufficient_overlap"] = result.loo_n_overlap.ge(jam_cfg["min_overlap"])
     result["jamstec_exclude_median_met"] = median.ge(jam_cfg["exclude_abs_median_m"])
