@@ -297,8 +297,9 @@ separately. No global bathymetry model is read.
 
 `config/cross_cruise_qc.json` sets both policies and the tier definitions.
 Use `--config`, `--min-other-groups`, or `--max-rounds` for a separate
-comparison. In files with cell ping times, order cells by first ping; an
-unflagged or unsupported cell, or a gap greater than 120 s, ends a segment.
+comparison. In files with cell ping times, join overlapping inconsistent
+ping intervals. A gap greater than 120 s, or an unflagged or unsupported
+cell whose first ping falls between intervals, starts another segment.
 Cruise products and file products without cell times use eight-connected
 inconsistent cells as a spatial approximation. A segment of at least three
 cells qualifies as clustered with the default configuration.

@@ -79,6 +79,7 @@ def final_cells(cells: pd.DataFrame, actions: pd.DataFrame, evidence: pd.DataFra
 
 
 def run(args: argparse.Namespace) -> int:
+    code_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     root, output = args.input_root.resolve(), args.qc_output_root.resolve()
     jamstec_root = (args.data_root / "jamstec").resolve()
     for source in (root, jamstec_root):
@@ -164,7 +165,7 @@ def run(args: argparse.Namespace) -> int:
         "policy": args.rule, "config_path": str(config_path),
         "config_sha256": hashlib.sha256(config_bytes).hexdigest(), "config": source_config,
         "effective_config": config,
-        "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "code_commit": code_commit,
         "stop_reason": status, "n_rounds": number, "n_input_cells": len(cells),
         "n_retained_input_cells": len(retained), "n_retained_cruise_cells": n_cruise_cells,
         "n_combined_cells": n_combined_cells,

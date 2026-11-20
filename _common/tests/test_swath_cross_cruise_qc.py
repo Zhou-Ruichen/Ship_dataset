@@ -8,7 +8,7 @@ import pandas as pd
 from pandas.testing import assert_frame_equal
 
 from _common.cells import encode_cell_key
-from ncei.swath import aggregation, qc, qc_evidence, qc_products, selection
+from ncei.swath import aggregation, cli, qc, qc_evidence, qc_products, selection
 
 
 class SwathCrossCruiseQCTest(unittest.TestCase):
@@ -97,6 +97,8 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         })
         flags = pd.Series(True, index=[0, 1, 2, 4])
         self.assertEqual(qc_evidence.time_segments(cells, flags, 2), {1: 1, 2: 2, 0: 2, 4: 3})
+        cells.loc[3, "ping_time_start_us"] = 3
+        self.assertEqual(qc_evidence.time_segments(cells, flags, 2), {1: 1, 2: 1, 0: 1, 4: 2})
         keys = pd.Series(encode_cell_key(np.array([0, 21_599, 5]), np.array([10, 11, 11])))
         self.assertEqual(qc_evidence.spatial_segments(keys).tolist(), [1, 1, 2])
 
@@ -121,6 +123,39 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         self.assertEqual(combined.loc[21, "quality_tier"], "B_tier")
         self.assertTrue(combined.loc[20, "vertical_datum_unharmonized"])
         self.assertTrue(combined.loc[21, "vertical_datum_unharmonized"])
+
+    def test_file_cli_retains_review_unit_and_removes_its_inconsistent_segment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs, outputs = root / "inputs", root / "outputs"
+            grid = pd.DataFrame({"lon_bin": 15, "lat_bin": np.arange(201, 226)})
+            times = np.arange(25, dtype="int64") * 1_000_000 + 1_000_000_000_000_000
+            for cruise, filekey, depth in (
+                ("target", "excluded", 1_000.0), ("target", "segment", np.r_[np.full(3, 200.0), np.full(22, 100.0)]),
+                ("first", "first", 100.0), ("second", "second", 101.0), ("third", "third", 102.0),
+            ):
+                destination = inputs / "file_cells_1min" / cruise / f"{filekey}.parquet"
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                grid.assign(median_depth_m=depth, n_points_pass=40, ping_time_start_us=times,
+                            ping_time_end_us=times).to_parquet(destination, index=False)
+            reference = root / qc_products.JAMSTEC_REFERENCE
+            reference.parent.mkdir(parents=True)
+            grid.assign(ship_depth_m=101.0).to_parquet(reference, index=False)
+
+            self.assertEqual(cli.main(["qc", "--input-root", str(inputs), "--qc-output-root", str(outputs),
+                                       "--data-root", str(root), "--unit", "file", "--rule", "tvu"]), 0)
+            actions = pd.read_parquet(outputs / "unit_actions.parquet").set_index("unit_id")
+            segments = pd.read_parquet(outputs / "segments/round_02.parquet")
+            target = pd.read_parquet(outputs / "cells_1min/target.parquet")
+            combined = pd.read_parquet(outputs / "combined_cells_1min.parquet")
+            self.assertEqual(actions.loc["excluded", "applied_action"], "exclude")
+            self.assertEqual(actions.loc["segment", "applied_action"], "review")
+            self.assertEqual(actions.loc["segment", "n_inconsistent_cell_cells"], 3)
+            self.assertEqual(segments.loc[0, "segment_basis"], "cell_ping_time")
+            self.assertEqual(segments.loc[0, "ping_time_end_us"], times[2])
+            self.assertEqual(len(target), 22)
+            self.assertEqual(len(combined), 25)
+            self.assertTrue(combined.quality_tier.eq("A_tier").all())
 
 
 if __name__ == "__main__":

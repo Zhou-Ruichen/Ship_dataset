@@ -107,18 +107,20 @@ def spatial_segments(cells: pd.Series) -> np.ndarray:
 
 
 def time_segments(cells: pd.DataFrame, flags: pd.Series, max_gap_us: int) -> dict[int, int]:
-    """Label consecutive inconsistent cells ordered by first contributing ping."""
+    """Connect inconsistent ping intervals without crossing intervening cells."""
     start_col, end_col = PING_TIME_COLUMNS
-    ordered = cells.sort_values([start_col, end_col, "cell"])
+    flagged = flags.reindex(cells.index, fill_value=False)
+    ordered = cells.loc[flagged].sort_values([start_col, end_col, "cell"])
+    interleaved = np.sort(cells.loc[~flagged, start_col].to_numpy(dtype=np.int64))
     labels = {}
     last_end = None
     segment = 0
-    for row, start, end, bad in zip(ordered.index, ordered[start_col], ordered[end_col],
-                                     flags.reindex(ordered.index, fill_value=False)):
-        if not bad:
-            last_end = None
-            continue
-        if last_end is None or start - last_end > max_gap_us:
+    for row, start, end in zip(ordered.index, ordered[start_col], ordered[end_col]):
+        interrupted = False
+        if last_end is not None and start > last_end:
+            next_index = interleaved.searchsorted(last_end, side="right")
+            interrupted = next_index < len(interleaved) and interleaved[next_index] < start
+        if interrupted or last_end is None or start - last_end > max_gap_us:
             segment += 1
             last_end = end
         else:
