@@ -39,6 +39,9 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--workers", type=int, default=1)
             command.add_argument("--concurrent-cruises", type=int, default=1,
                                  help="Cruises processed at once, each with --workers decoders (default: 1).")
+            command.add_argument("--scratch-root", type=Path,
+                                 help="Directory for transient decompressed sources and listings, e.g. /dev/shm/swath "
+                                      "(default: the output _tmp directory).")
             command.add_argument("--no-version-selection", action="store_true")
             command.add_argument("--version-interval-margin-seconds", type=float, default=1,
                                  help="Pad same-line version intervals at each endpoint (default: 1 s).")
@@ -152,4 +155,4 @@ def main(argv: list[str] | None = None) -> int:
     pipeline.record_invocation(output, targets, ledger, args.workers, args.resume, rerun=rerun)
     return pipeline.run(output, targets, directories, invalid_pings, args.workers, args.resume, data_root,
                         rerun=rerun, ledger=ledger, environment=environment, options=options,
-                        concurrent_cruises=args.concurrent_cruises)
+                        concurrent_cruises=args.concurrent_cruises, scratch_root=args.scratch_root)

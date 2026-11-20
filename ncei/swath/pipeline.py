@@ -70,6 +70,7 @@ def gzip_source_integrity(source: Source, ledger: Path) -> dict:
 
 
 def scan_file(job: tuple[Source, bool], *, temp: Path, environment: Path) -> tuple[str, Scan | str]:
+    """Read ping times for version selection; `temp` holds only transient decode files."""
     source, compare = job
     try:
         result = scan_version(source, temp=temp, environment=environment, compare_flags=compare)
@@ -80,8 +81,10 @@ def scan_file(job: tuple[Source, bool], *, temp: Path, environment: Path) -> tup
 
 def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], *,
                  temp: Path, invalid_pings: dict, environment: Path, ledger: Path = LEDGER,
-                 options: QualityOptions = QualityOptions(),
+                 options: QualityOptions = QualityOptions(), scratch: Path | None = None,
                  ) -> dict:
+    """Decode and select one source; transient decode files go to `scratch`, shards to `temp`."""
+    scratch = scratch or temp
     started = time.monotonic()
     source, role, replaced_idx, scan = job
     key = source.filekey
@@ -107,7 +110,7 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], 
               **{sign: dict.fromkeys(STAGE_COUNTS, 0) for sign in ("positive", "negative")}}
     if source.supported:
         try:
-            beams = decode(source, temp, environment, retain_navigation=True)
+            beams = decode(source, scratch, environment, retain_navigation=True)
             navigation = beams.attrs.pop("navigation")
             row.update(beams.attrs)
             partial_xtf = partial_xtf_listing(row)
@@ -136,7 +139,7 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], 
                     archive_good = apply_edits(beams, navigation, good, read_esf(archived))
                     row["archive_esf_path"] = str(archived)
                 if options.mbclean_args and role == "raw":
-                    cleaned = clean_source(source, temp, environment, options.mbclean_args, archived)
+                    cleaned = clean_source(source, scratch, environment, options.mbclean_args, archived)
                     clean_good = apply_edits(beams, navigation, good, cleaned)
                     row["mbclean_applied"] = True
             triples, counts = grid_candidates(beams, invalid_pings.get(key, set()), replaced=replaced,
@@ -165,13 +168,17 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], 
 
 def process_cruise(cruise: str, sources: list[Source], output: Path,
                    invalid_pings: dict, workers: int, data_root: Path = ROOT, ledger: Path = LEDGER, *,
-                   environment: Path | None = None, options: QualityOptions = QualityOptions()
-                   ) -> tuple[list[dict], dict]:
+                   environment: Path | None = None, options: QualityOptions = QualityOptions(),
+                   scratch_root: Path | None = None) -> tuple[list[dict], dict]:
     started = time.monotonic()
     temp = output / "_tmp" / cruise
     if temp.exists():
         shutil.rmtree(temp)
     temp.mkdir(parents=True)
+    scratch = scratch_root / cruise if scratch_root else temp
+    if scratch_root:
+        shutil.rmtree(scratch, ignore_errors=True)
+        scratch.mkdir(parents=True)
     cells = output / "cells_1min" / f"{cruise}.parquet"
     cells.unlink(missing_ok=True)
     file_cells = output / "file_cells_1min" / cruise
@@ -182,7 +189,7 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
     if not options.select_versions:
         groups = []
     jobs = [(source, source.filekey in compare) for members, compare in groups for source in members]
-    scan = partial(scan_file, temp=temp, environment=environment)
+    scan = partial(scan_file, temp=scratch, environment=environment)
 
     def pool_context():
         return (ProcessPoolExecutor(max_workers=workers, mp_context=POOL_CONTEXT)
@@ -195,7 +202,7 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         replaced = select_versions(groups, versions, scans,
                                     interval_margin_us=round(options.version_interval_margin_seconds * 1e6))
         process = partial(process_file, temp=temp, invalid_pings=invalid_pings, environment=environment,
-                          ledger=ledger, options=options)
+                          ledger=ledger, options=options, scratch=scratch)
         empty = np.empty(0, dtype=np.int64)
         file_jobs = [
             (source, versions[source.filekey].role if source.supported else None, replaced.get(source.filekey, empty),
@@ -263,6 +270,8 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         if result["n_selected"] != counts["n_selected"]:
             raise ValueError(f"{cruise}: selected-file and aggregated beam counts disagree")
         summary.update(n_cells=result["n_cells"], cells_path=str(cells.relative_to(output)))
+    if scratch_root:
+        shutil.rmtree(scratch, ignore_errors=True)
     summary["runtime_seconds"] = time.monotonic() - started
     return rows, summary
 
@@ -369,7 +378,7 @@ def record_invocation(output: Path, targets: list[str], ledger: Path, workers: i
 def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path, Path]]], invalid_pings: dict,
         workers: int, resume: bool, data_root: Path = ROOT, *, rerun: bool = False, ledger: Path = LEDGER,
         environment: Path | None = None, options: QualityOptions = QualityOptions(),
-        concurrent_cruises: int = 1) -> int:
+        concurrent_cruises: int = 1, scratch_root: Path | None = None) -> int:
     """Process cruises in list order; up to `concurrent_cruises` run at once, each with its own pool."""
     failures = 0
 
@@ -379,7 +388,7 @@ def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path
             (output / "_completed" / cruise).unlink(missing_ok=True)
             (output / "_checkpoints" / f"{cruise}.json").unlink(missing_ok=True)
         rows, summary = process_cruise(cruise, inputs, output, invalid_pings, workers, data_root, ledger,
-                                       environment=environment, options=options)
+                                       environment=environment, options=options, scratch_root=scratch_root)
         checkpoint(output, rows, summary)
         print(f"{cruise}: {summary['status']}; {summary['n_rows']:,} beams; "
               f"{summary['n_selected']:,} selected; {summary['n_cells']:,} cells; "

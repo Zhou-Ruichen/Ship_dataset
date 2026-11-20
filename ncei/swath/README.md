@@ -22,7 +22,12 @@ supplied order; otherwise RR0913 is processed first when present. `--workers` co
 cruise, with a positive worker count. `--concurrent-cruises N` (default 1) processes up to N cruises at
 once, each with its own pool of `--workers` processes; per-file cells and cell
 partitions of large cruises are also aggregated in the pool. Outputs do not
-depend on either setting (RR0913 and 2003_Amundsen identical at 1×32 and 2×16). A batch stops before its next cruise when data2 has less
+depend on either setting (RR0913 and 2003_Amundsen identical at 1×32 and 2×16).
+`--scratch-root DIR` puts the transient decompressed source and MB-System
+listings of each file under `DIR/<cruise>/` (for example `/dev/shm/swath`)
+instead of the output `_tmp/`; selected-sounding shards stay in `_tmp/`.
+This removes most write traffic on the output disk and does not change
+outputs (RR0913 identical). A batch stops before its next cruise when data2 has less
 than 300 GB free.
 
 The default raw roots are `ncei/raw_round2/platforms_tree` and
