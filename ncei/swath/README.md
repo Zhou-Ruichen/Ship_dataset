@@ -44,7 +44,7 @@ Finite-depth U0 membership defines `good`. Among the remaining U3 rows,
 `F == 1` is `null`; a set low bit and a reason bit in `0xFC` are `flagged`;
 otherwise the state is `unknown`. This follows the pinned version's
 [MBIO flag tests](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mb_status.h#L428-L459).
-The source-to-flag rules below use MB-System 5.8.3beta16-1d9a52ce+48093946.
+The source-to-flag rules below use MB-System 5.8.3beta16-1d9a52ce+48093946+readfix.
 
 | Format | Source fields read by MB-System |
 | --- | --- |
@@ -53,7 +53,12 @@ The source-to-flag rules below use MB-System 5.8.3beta16-1d9a52ce+48093946.
 | MB59 | The [processing-format reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_em710mba.c#L3645-L3662) reads the stored signed MBIO flag byte. A non-null flag stays flagged even when depth is NaN. |
 | MB94 | The [XSE reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_xse.c#L605-L619) maps quality 1 to good, the other values below 8 to sonar flags, 10 to manual, 20 to filter, and 8 and the remaining values to null. |
 | MB183 | The [HSDS2 processing-format reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_hsds2lam.c#L286-L295) reads the stored `pr_beamflag` bytes; [extraction](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_atlas.c#L406-L417) exposes them as MBIO flags. |
-| MB261 | The [KMALL reader](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_kemkmall.c#L2289-L2297) uses the stored byte if `beamflag_enabled == 1`. [Otherwise](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbr_kemkmall.c#L2370-L2385), detection type ≥2 is null, type 1 or quality factor [above 50](https://github.com/dwcaress/MB-System/blob/1d9a52ce/src/mbio/mbsys_kmbes.h#L181) is sonar flagged, and other detections are good. |
+| MB121 | `GSF_IGNORE_PING` flags the otherwise usable soundings as manual edits. The source ping and navigation remain available for version matching; its soundings do not appear in U0. |
+| MB261 | The KMALL reader uses stored flags only when an MB-System `#XMB` datagram is present and `beamflag_enabled == 1`. Otherwise, detection type ≥2 is null, type 1 or quality factor above 50 is sonar flagged, and other detections are good. |
+
+Records without bathymetry retain their source navigation and emit no U3
+or U0 soundings. The [readfix report](../../.trellis/tasks/11-20-swath-standard-qc/mbsystem_patch.md)
+describes the local MB-System changes and their source-file checks.
 
 MB162, MB163, MB201 and MB51 remain unsupported; their reasons are
 recorded in `census.parquet`. `.xyz.gz` and numbered `.d<digits>.gz` files
@@ -74,11 +79,14 @@ python -m ncei.swath run --data-root /mnt/data2/00-Data/ship \
 ```
 
 `--data-root` supplies the MB-System environment at
-`ncei/derived/mbsystem_environments/5.8.3beta16-1d9a52ce+48093946/`, historical
+`ncei/derived/mbsystem_environments/5.8.3beta16-1d9a52ce+48093946+readfix/`, historical
 extraction keys, and review records. `--ledger`, `--exclude-pings`, repeatable
 `--raw-root`, and `--output-root` can each point outside the code checkout.
 Pass `--mbsystem-environment PATH` to select a different build for `run` or
 `points`. The path contains `bin/gzip` and `build/mbsystem/src/utilities/`.
+`run_parameters.json` records the environment path and version. To resume a
+run started with a different environment, pass its original path explicitly;
+use a new output root to change environments.
 `run`, `points`, and `census` require an explicit output root outside the
 20261112 product. `coverage` accepts `--strict-path` and `--regions-yaml`
 for its two references and only prints the results when reading the 20261112

@@ -17,7 +17,7 @@ from _common.mbsystem import PING_NAVIGATION_SCHEMA, read_ping_navigation, times
 
 from .sources import ROOT, Source
 
-MBSYSTEM_VERSION = "5.8.3beta16-1d9a52ce+48093946"
+MBSYSTEM_VERSION = "5.8.3beta16-1d9a52ce+48093946+readfix"
 ENVIRONMENT_RELATIVE = Path("ncei/derived/mbsystem_environments") / MBSYSTEM_VERSION
 ENVIRONMENT = ROOT / ENVIRONMENT_RELATIVE
 BEAM_COLUMNS = ["epoch", "native_ping_counter", "beam_index", "lon", "lat", "depth_raw", "heading"]

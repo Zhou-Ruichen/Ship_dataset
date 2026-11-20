@@ -53,7 +53,7 @@ class SwathFormatDecodeTest(unittest.TestCase):
         self.check_sample(183, {"good": 138, "null": 2}, 1, 1086528593555000, [636.743, 794.5769])
 
     def test_mb261(self):
-        self.check_sample(261, {"good": 1472, "null": 125, "flagged": 3}, 2, 1626144175037237, [4625.8999, 4777.2622])
+        self.check_sample(261, {"good": 1471, "null": 129}, 2, 1626144175037237, [4625.8999, 4756.0083])
 
     def test_new_filename_suffixes_and_mislabeled_mb43(self):
         with tempfile.TemporaryDirectory() as name:
@@ -237,6 +237,19 @@ class SwathFormatDecodeTest(unittest.TestCase):
             rows = pd.read_parquet(output / "cruises.parquet").set_index("cruise")
             self.assertEqual(rows.loc["NEW", "mbsystem_version"], "custom")
             self.assertEqual(rows.loc["NEW", "mbsystem_environment"], str(root / "custom"))
+
+    def test_run_records_default_readfix_environment(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            output = root / "output"
+            output.mkdir()
+            with patch.object(exclusions, "write_sensitivity", side_effect=lambda path, _: path.write_bytes(b"fixture")):
+                pipeline.prepare_run(output, [root / "raw"], False, None, False, data_root=root)
+            parameters = json.loads((output / "run_parameters.json").read_text())
+            version = "5.8.3beta16-1d9a52ce+48093946+readfix"
+            self.assertEqual(parameters["mbsystem_version"], version)
+            self.assertEqual(parameters["mbsystem_environment"],
+                             str(root / "ncei/derived/mbsystem_environments" / version))
 
 
 if __name__ == "__main__":
