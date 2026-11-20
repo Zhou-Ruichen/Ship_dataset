@@ -57,6 +57,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from _common.cells import aggregate_points
 from _common.file_io import atomic_write_df, write_errors_tsv
 from _common.script_utils import setup_logging
 
@@ -101,99 +102,36 @@ def get_run_paths(run_label: str, cell_size: str):
     )
 
 
-# ---------------------------------------------------------------------------
-# Cell binning
-# ---------------------------------------------------------------------------
-def compute_cell_bins(lon: np.ndarray, lat: np.ndarray, cell_deg: float):
-    lon_bin = np.floor((lon + 180.0) / cell_deg).astype(np.int32)
-    lat_bin = np.floor((lat + 90.0) / cell_deg).astype(np.int32)
-    return lon_bin, lat_bin
-
-
-def cell_id_from_bins(lat_bin: np.ndarray, lon_bin: np.ndarray, cell_size: str) -> np.ndarray:
-    # Vectorized string construction
-    return np.char.add(
-        np.char.add(
-            np.char.add(f"{cell_size}_", lat_bin.astype(str)),
-            "_"
-        ),
-        lon_bin.astype(str),
-    )
-
-
-def lon_center_from_bin(lon_bin: np.ndarray, cell_deg: float) -> np.ndarray:
-    return -180.0 + (lon_bin.astype(np.float64) + 0.5) * cell_deg
-
-
-def lat_center_from_bin(lat_bin: np.ndarray, cell_deg: float) -> np.ndarray:
-    return -90.0 + (lat_bin.astype(np.float64) + 0.5) * cell_deg
-
-
-# ---------------------------------------------------------------------------
-# Aggregate chunk into cell groups
-# ---------------------------------------------------------------------------
-def aggregate_chunk(
-    chunk: pd.DataFrame,
-    cell_deg: float,
-    cell_size: str,
-) -> pd.DataFrame:
-    """Aggregate a chunk of qc-passed points into cell-level stats.
-
-    Returns DataFrame with one row per (file_id, cell_id).
-    """
-    # Filter to qc_pass_basic only
-    mask = chunk["qc_pass_basic"] == True  # noqa: E712
-    df = chunk.loc[mask].copy()
-
-    if len(df) == 0:
+def aggregate_chunk(chunk: pd.DataFrame, cell_deg: float, cell_size: str) -> pd.DataFrame:
+    """Aggregate basic-QC soundings into one row per cell of a file chunk."""
+    selected = chunk.loc[chunk["qc_pass_basic"].eq(True)].copy()
+    if selected.empty:
         return pd.DataFrame()
 
-    lon = df["lon"].values
-    lat = df["lat"].values
-    depth = df["depth_m_positive_down"].values
-    elev = df["elev_m"].values
-
-    lon_bin, lat_bin = compute_cell_bins(lon, lat, cell_deg)
-    df["lon_bin"] = lon_bin
-    df["lat_bin"] = lat_bin
-    df["cell_id"] = cell_id_from_bins(lat_bin, lon_bin, cell_size)
-    df["lon_center"] = lon_center_from_bin(lon_bin, cell_deg)
-    df["lat_center"] = lat_center_from_bin(lat_bin, cell_deg)
-
-    # Count non-null date_raw, time_raw, sonar_idx
-    df["has_date"] = df["date_raw"].notna().astype(np.int32)
-    df["has_time"] = df["time_raw"].notna().astype(np.int32)
-    df["has_sonar"] = df["sonar_idx"].notna().astype(np.int32)
-
-    # Group by cell
-    grouped = df.groupby(["cell_id", "lon_bin", "lat_bin", "lon_center", "lat_center"])
-
-    agg = grouped.agg(
-        n_points=("depth_m_positive_down", "size"),
-        median_depth_m_positive_down=("depth_m_positive_down", "median"),
-        mean_depth_m_positive_down=("depth_m_positive_down", "mean"),
-        std_depth_m=("depth_m_positive_down", "std"),
-        min_depth_m=("depth_m_positive_down", "min"),
-        max_depth_m=("depth_m_positive_down", "max"),
-        q25_depth_m=("depth_m_positive_down", lambda x: x.quantile(0.25)),
-        q75_depth_m=("depth_m_positive_down", lambda x: x.quantile(0.75)),
-        mean_elev_m=("elev_m", "mean"),
-        n_date_nonnull=("has_date", "sum"),
-        n_time_nonnull=("has_time", "sum"),
-        n_sonar_idx_nonnull=("has_sonar", "sum"),
+    selected["has_date"] = selected["date_raw"].notna().astype(np.int32)
+    selected["has_time"] = selected["time_raw"].notna().astype(np.int32)
+    selected["has_sonar"] = selected["sonar_idx"].notna().astype(np.int32)
+    agg = aggregate_points(
+        selected,
+        cell_deg=cell_deg,
+        cell_size=cell_size,
+        cells_per_degree=None,
+        bin_dtype=np.int32,
+        median_col="median_depth_m_positive_down",
+        mean_col="mean_depth_m_positive_down",
+        count_col="n_points",
+        std_fill=0.0,
+        duplicate_cols=None,
+        keep_quantiles=True,
+        extra_aggs={
+            "mean_elev_m": ("elev_m", "mean"),
+            "n_date_nonnull": ("has_date", "sum"),
+            "n_time_nonnull": ("has_time", "sum"),
+            "n_sonar_idx_nonnull": ("has_sonar", "sum"),
+        },
     )
-
-    # Reset index to get cell_id, lon_bin, lat_bin, lon_center, lat_center as columns
-    agg = agg.reset_index()
-
-    # Derive remaining columns
-    agg["median_elev_m"] = -agg["median_depth_m_positive_down"]
-    agg["iqr_depth_m"] = agg["q75_depth_m"] - agg["q25_depth_m"]
+    agg.insert(agg.columns.get_loc("iqr_depth_m"), "median_elev_m", -agg["median_depth_m_positive_down"])
     agg["cell_size"] = cell_size
-
-    # Fill NaN std (single-point cells)
-    agg["std_depth_m"] = agg["std_depth_m"].fillna(0.0)
-
     return agg
 
 

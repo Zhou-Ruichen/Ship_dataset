@@ -79,6 +79,9 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 ROOT_DIR = SCRIPT_DIR.parent          # ncei/
 REPO_ROOT = ROOT_DIR.parent           # ship/
 
+from _common.cells import aggregate_points as aggregate_points
+from _common.cells import attach_constant_cols as attach_cell_metadata
+from _common.cells import encode_cell_key as _encode_cell_key
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
 from _common.script_utils import markdown_table, setup_logging
 
@@ -251,19 +254,6 @@ def compose_output_path(branch: str, track_id: str, source_tag: str) -> Path:
 # Integer cell-key packing: both bins are already non-negative; multiply
 # lat by the lon bin span (21,601 to leave room for the +180° endpoint
 # rounding edge) and add lon. Round-trips losslessly.
-_LON_BIN_SPAN = 21_601  # 360 * 60 + 1 (allow inclusive upper bound)
-
-
-def _encode_cell_key(lon_bin: np.ndarray, lat_bin: np.ndarray) -> np.ndarray:
-    return lat_bin.astype(np.int64) * _LON_BIN_SPAN + lon_bin.astype(np.int64)
-
-
-def _decode_cell_key(key: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    lat_bin = (key // _LON_BIN_SPAN).astype(np.int64)
-    lon_bin = (key % _LON_BIN_SPAN).astype(np.int64)
-    return lon_bin, lat_bin
-
-
 def selection_columns(selection_policy: str) -> list[str]:
     """Columns required by the explicit point-selection policy."""
     if selection_policy not in SELECTION_POLICIES:
@@ -308,170 +298,6 @@ def record_exclusion_mask(points: pd.DataFrame, exclusions: pd.DataFrame | None)
     return mask
 
 
-def aggregate_points(points: pd.DataFrame) -> pd.DataFrame:
-    """Bin lon/lat into 1-arcmin cells and aggregate per cell.
-
-    Input must already be filtered to pass-basic rows and contain
-    columns lon, lat, depth_m_positive_down. Returns a DataFrame with
-    `cell_id` (string) plus per-cell stats.
-
-    Performance: keyed on a packed int64 `cell_key` rather than the
-    string `cell_id` until the very end. This matters at the M.rar
-    scale (~38M rows / ~9M cells per quadrant) where a string-keyed
-    pandas groupby is ~2 orders of magnitude slower than an
-    integer-keyed one (the limiting factor for a same-mount run is
-    cell_id formatting, not the underlying aggregation).
-
-    Duplicate-triple counting follows the same convention as
-    `06_supplementary_quality_check.py` Check B (verbatim):
-    pandas `DataFrame.duplicated(keep='first')` over the raw
-    `(lon, lat, depth_m_positive_down)` triple with exact float
-    equality — no rounding, no snapping. Per-cell scoping is achieved
-    by including `cell_key` as the leading column of the dedup key so
-    triples in different cells are counted independently.
-    """
-    empty_cols = [
-        "cell_id",
-        "lon_bin",
-        "lat_bin",
-        "lon_center",
-        "lat_center",
-        "n_points_pass",
-        "n_unique_triples",
-        "duplicate_ratio",
-        "median_depth_m",
-        "mean_depth_m",
-        "std_depth_m",
-        "min_depth_m",
-        "max_depth_m",
-        "range_depth_m",
-        "iqr_depth_m",
-        "median_depth_m_all_points",
-        "median_depth_m_unique_triples",
-    ]
-    if points.empty:
-        return pd.DataFrame(columns=empty_cols)
-
-    lon = points["lon"].to_numpy(dtype=np.float64)
-    lat = points["lat"].to_numpy(dtype=np.float64)
-    depth = points["depth_m_positive_down"].to_numpy(dtype=np.float64)
-
-    # ----- 1-arcmin binning (spec-canonical: +180/+90 offset, non-negative) -----
-    # The points have already passed Step 03A's valid_lon/valid_lat
-    # checks; this is just deterministic binning.
-    lon_bin = np.floor((lon + 180.0) * 60.0).astype(np.int64)
-    lat_bin = np.floor((lat + 90.0) * 60.0).astype(np.int64)
-    cell_key = _encode_cell_key(lon_bin, lat_bin)
-
-    # ----- Vectorized depth stats per cell, keyed by int cell_key -----
-    base_df = pd.DataFrame(
-        {"cell_key": cell_key, "depth": depth}
-    )
-    g_basic = base_df.groupby("cell_key", sort=False)["depth"]
-    stats = g_basic.agg(
-        n_points_pass="size",
-        median_depth_m="median",
-        mean_depth_m="mean",
-        std_depth_m=lambda s: s.std(ddof=1) if len(s) > 1 else float("nan"),
-        min_depth_m="min",
-        max_depth_m="max",
-    )
-    # Quantile in one pass; pandas returns a MultiIndex (cell_key, q).
-    qres = g_basic.quantile([0.25, 0.75]).unstack(level=-1)
-    qres.columns = ["q25_depth_m", "q75_depth_m"]
-    iqr = qres["q75_depth_m"] - qres["q25_depth_m"]
-
-    # ----- Per-cell duplicate-triple counting (single pass) -----
-    # Per-cell scoping via cell_key in the dedup key: identical
-    # (lon, lat, depth) in two different cells stay as separate unique
-    # triples; only an exact repeat within the same cell counts as a
-    # duplicate.
-    triples = pd.DataFrame(
-        {"cell_key": cell_key, "lon": lon, "lat": lat, "depth": depth}
-    )
-    dup_mask = triples.duplicated(
-        subset=["cell_key", "lon", "lat", "depth"], keep="first"
-    )
-    unique_df = triples.loc[~dup_mask]
-    n_unique_per_cell = unique_df.groupby("cell_key", sort=False).size()
-    median_unique_per_cell = (
-        unique_df.groupby("cell_key", sort=False)["depth"].median()
-    )
-
-    # ----- Assemble per-cell row table -----
-    cell_keys = stats.index.to_numpy(dtype=np.int64)
-    n_points_pass = stats["n_points_pass"].to_numpy(dtype=np.int64)
-    n_unique = (
-        n_unique_per_cell.reindex(stats.index).fillna(0).to_numpy(dtype=np.int64)
-    )
-    median_unique = (
-        median_unique_per_cell.reindex(stats.index).to_numpy(dtype=np.float64)
-    )
-
-    lon_bin_g, lat_bin_g = _decode_cell_key(cell_keys)
-    median_d = stats["median_depth_m"].to_numpy(dtype=np.float64)
-    out = pd.DataFrame(
-        {
-            "cell_key": cell_keys,
-            "lon_bin": lon_bin_g,
-            "lat_bin": lat_bin_g,
-            "lon_center": -180.0 + (lon_bin_g + 0.5) / 60.0,
-            "lat_center": -90.0 + (lat_bin_g + 0.5) / 60.0,
-            "n_points_pass": n_points_pass,
-            "n_unique_triples": n_unique,
-            "duplicate_ratio": np.where(
-                n_points_pass > 0, 1.0 - n_unique / n_points_pass, 0.0
-            ),
-            "median_depth_m": median_d,
-            "mean_depth_m": stats["mean_depth_m"].to_numpy(dtype=np.float64),
-            "std_depth_m": stats["std_depth_m"].to_numpy(dtype=np.float64),
-            "min_depth_m": stats["min_depth_m"].to_numpy(dtype=np.float64),
-            "max_depth_m": stats["max_depth_m"].to_numpy(dtype=np.float64),
-            "iqr_depth_m": iqr.reindex(stats.index).to_numpy(dtype=np.float64),
-            "median_depth_m_all_points": median_d,
-            "median_depth_m_unique_triples": median_unique,
-        }
-    )
-    out["range_depth_m"] = out["max_depth_m"] - out["min_depth_m"]
-
-    # Compose the string cell_id once on the cell-level table (NOT on the
-    # 38M-row M.rar input). Format: f"1min_{lat_bin}_{lon_bin}" per
-    # `data-contracts.md` (cell-id formula MUST match exactly so Step 04b
-    # / downstream JAMSTEC joins succeed).
-    out["cell_id"] = (
-        "1min_"
-        + out["lat_bin"].astype(str)
-        + "_"
-        + out["lon_bin"].astype(str)
-    )
-
-    # Sort by cell_id string for deterministic file ordering.
-    out = out.drop(columns=["cell_key"]).sort_values("cell_id").reset_index(drop=True)
-    # Reorder to canonical preview order; downstream `attach_constant_cols`
-    # will pull only OUTPUT_COLUMNS in the contract order.
-    return out[
-        [
-            "cell_id",
-            "lon_bin",
-            "lat_bin",
-            "lon_center",
-            "lat_center",
-            "n_points_pass",
-            "n_unique_triples",
-            "duplicate_ratio",
-            "median_depth_m",
-            "mean_depth_m",
-            "std_depth_m",
-            "min_depth_m",
-            "max_depth_m",
-            "range_depth_m",
-            "iqr_depth_m",
-            "median_depth_m_all_points",
-            "median_depth_m_unique_triples",
-        ]
-    ]
-
-
 def attach_constant_cols(
     cell_df: pd.DataFrame,
     *,
@@ -483,20 +309,16 @@ def attach_constant_cols(
     manual_review_flag: bool,
 ) -> pd.DataFrame:
     """Add the constant identification columns and order to the brief schema."""
-    df = cell_df.copy()
-    df["track_id"] = str(track_id)
-    df["source_type"] = str(source_type)
-    df["source_completeness"] = str(source_completeness)
-    df["instrument_class_pred"] = str(instrument_class_pred)
-    df["branch"] = str(branch)
-    df["manual_review_flag"] = bool(manual_review_flag)
-
-    # Reorder to match OUTPUT_COLUMNS.
-    for col in OUTPUT_COLUMNS:
-        if col not in df.columns:
-            raise ValueError(f"missing required output column: {col}")
-    df = df[OUTPUT_COLUMNS]
-    return df
+    return attach_cell_metadata(
+        cell_df,
+        columns=OUTPUT_COLUMNS,
+        track_id=str(track_id),
+        source_type=str(source_type),
+        source_completeness=str(source_completeness),
+        instrument_class_pred=str(instrument_class_pred),
+        branch=str(branch),
+        manual_review_flag=bool(manual_review_flag),
+    )
 
 
 # ---------------------------------------------------------------------------
