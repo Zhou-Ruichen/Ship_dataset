@@ -277,3 +277,7 @@ python3 "$tmp/analyze.py"
 ```
 
 恢复后的核对点是正式路径下 48/48 不变比较、四组定向结果和 ASan 日志与临时构建一致，并检查 `ldd` 不指向旧环境的构建目录。
+
+## 正式环境（2026-11-20 主代理建成）
+
+`ncei/derived/mbsystem_environments/5.8.3beta16-1d9a52ce+48093946+readfix/` 已按上节命令建成，脚本退出 0。正式路径下的回归与临时构建一致：12 个不变样本 48/48 组逐字节相同；DA0301 导航与 U3 逐字节不变、8 个 ignore ping 的 U0 由 1,350 束变为 0；DG2301_Leg4 4,608 束与厂家字段规则一致（U0 4,288→4,295）；KN161L06 导航 244 行（退出 9）→ 254 行（退出 0）；NMC2023 导航 615 行、声束 0 行。`mblist` 的 `ldd` 无指向旧环境的库。源码、补丁、回归脚本、`regression_results.json`、`analysis_results.json` 和构建日志 `make_readfix_env.log` 均已复制到该环境目录。
