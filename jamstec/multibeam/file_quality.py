@@ -25,20 +25,17 @@ Run from repo root:
 
 import argparse
 import logging
-import os
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
+from _common.file_disposition import apply_priority_action
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
 
 from ._paths import PROJECT_ROOT
@@ -78,20 +75,17 @@ FLAG_PRIORITY = {"keep": 0, "high_variance_review": 1, "review": 2, "exclude": 3
 
 def apply_flag(flags_df: pd.DataFrame, mask: pd.Series,
                quality_flag: str, flag_reason: str, flag_source: str,
-               exclude_from_primary_cells: bool = False) -> None:
+               exclude_from_primary_cells: bool = False) -> int:
     """Apply a quality flag to rows matching mask, respecting priority."""
-    target_priority = FLAG_PRIORITY[quality_flag]
-    # Only upgrade (never downgrade)
-    upgrade_mask = mask & (
-        flags_df["_flag_priority"] < target_priority
+    return apply_priority_action(
+        flags_df, mask, priority_col="_flag_priority", priority=FLAG_PRIORITY[quality_flag],
+        assignments={
+            "quality_flag": quality_flag,
+            "exclude_from_primary_cells": exclude_from_primary_cells,
+            "flag_reason": flag_reason,
+            "flag_source": flag_source,
+        },
     )
-    n_applied = upgrade_mask.sum()
-    flags_df.loc[upgrade_mask, "quality_flag"] = quality_flag
-    flags_df.loc[upgrade_mask, "exclude_from_primary_cells"] = exclude_from_primary_cells
-    flags_df.loc[upgrade_mask, "flag_reason"] = flag_reason
-    flags_df.loc[upgrade_mask, "flag_source"] = flag_source
-    flags_df.loc[upgrade_mask, "_flag_priority"] = target_priority
-    return n_applied
 
 
 def build_quality_flags(args) -> pd.DataFrame:

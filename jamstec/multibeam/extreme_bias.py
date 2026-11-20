@@ -42,6 +42,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from _common.file_disposition import DispositionRule, first_match
 from _common.overlap_residuals import (
     leave_one_group_out_residuals,
     residual_stats,
@@ -299,6 +300,36 @@ def aggregate_cruise_audit(
     return df
 
 
+RECOMMENDATION_RULES = (
+    DispositionRule(
+        "exclude_candidate", lambda row: pd.notna(row.file_prefix) and row.abs_file_median >= EXCLUDE_ABS_MEDIAN,
+        lambda row: f"{row.file_prefix}: abs(other_file_median)={row.abs_file_median:.1f}m >= {EXCLUDE_ABS_MEDIAN}m",
+    ),
+    DispositionRule(
+        "review_candidate", lambda row: pd.notna(row.file_prefix) and row.abs_file_median >= REVIEW_ABS_MEDIAN_LOW,
+        lambda row: f"{row.file_prefix}: abs(other_file_median)={row.abs_file_median:.1f}m in [{REVIEW_ABS_MEDIAN_LOW},{REVIEW_ABS_MEDIAN_HIGH})m",
+    ),
+    DispositionRule("keep", lambda row: pd.isna(row["median"]), "insufficient overlap data for classification"),
+    DispositionRule(
+        "exclude_candidate", lambda row: pd.notna(row.cruise_prefix) and row.abs_median > EXCLUDE_ABS_MEDIAN,
+        lambda row: f"{row.cruise_prefix}: abs(other_cruise_median)={row.abs_median:.1f}m > {EXCLUDE_ABS_MEDIAN}m",
+    ),
+    DispositionRule(
+        "exclude_candidate", lambda row: row.n_other_cruise >= EXCLUDE_MIN_OVERLAP and row.abs_median >= EXCLUDE_ABS_MEDIAN,
+        lambda row: f"n_other_cruise={int(row.n_other_cruise)}, abs(median)={row.abs_median:.1f}m >= {EXCLUDE_ABS_MEDIAN}m",
+    ),
+    DispositionRule(
+        "review_candidate",
+        lambda row: row.n_other_cruise >= EXCLUDE_MIN_OVERLAP and REVIEW_ABS_MEDIAN_LOW <= row.abs_median < REVIEW_ABS_MEDIAN_HIGH,
+        lambda row: f"n_other_cruise={int(row.n_other_cruise)}, abs(median)={row.abs_median:.1f}m in [{REVIEW_ABS_MEDIAN_LOW},{REVIEW_ABS_MEDIAN_HIGH})m",
+    ),
+    DispositionRule(
+        "high_variance_review", lambda row: row.abs_median < REVIEW_ABS_MEDIAN_LOW and pd.notna(row.rmse) and row.rmse >= HIGH_VARIANCE_RMSE,
+        lambda row: f"median={row['median']:.1f}m < {REVIEW_ABS_MEDIAN_LOW}m, RMSE={row.rmse:.1f}m >= {HIGH_VARIANCE_RMSE}m",
+    ),
+)
+
+
 def _classify_action(
     n_other_cruise: float,
     other_cruise_med: float,
@@ -317,36 +348,18 @@ def _classify_action(
     ]
     matched = rules.loc[matched_ids]
 
-    # The reviewed file exception uses the other-file rather than the
-    # other-cruise median; retain its original threshold order and wording.
     file_rules = matched[matched["evidence_field"].eq("other_file")]
-    if not file_rules.empty and pd.notna(other_file_med):
-        prefix = file_rules.iloc[0]["reason_prefix"]
-        if abs(other_file_med) >= EXCLUDE_ABS_MEDIAN:
-            return "exclude_candidate", f"{prefix}: abs(other_file_median)={abs(other_file_med):.1f}m >= {EXCLUDE_ABS_MEDIAN}m"
-        if abs(other_file_med) >= REVIEW_ABS_MEDIAN_LOW:
-            return "review_candidate", f"{prefix}: abs(other_file_median)={abs(other_file_med):.1f}m in [{REVIEW_ABS_MEDIAN_LOW},{REVIEW_ABS_MEDIAN_HIGH})m"
-
-    if pd.isna(other_cruise_med):
-        return "keep", "insufficient overlap data for classification"
-
-    abs_med = abs(other_cruise_med)
-
     cruise_rules = matched[matched["evidence_field"].eq("other_cruise")]
-    if not cruise_rules.empty and abs_med > EXCLUDE_ABS_MEDIAN:
-        prefix = cruise_rules.iloc[0]["reason_prefix"]
-        return "exclude_candidate", f"{prefix}: abs(other_cruise_median)={abs_med:.1f}m > {EXCLUDE_ABS_MEDIAN}m"
-
-    if n_other_cruise >= EXCLUDE_MIN_OVERLAP and abs_med >= EXCLUDE_ABS_MEDIAN:
-        return "exclude_candidate", f"n_other_cruise={int(n_other_cruise)}, abs(median)={abs_med:.1f}m >= {EXCLUDE_ABS_MEDIAN}m"
-
-    if n_other_cruise >= EXCLUDE_MIN_OVERLAP and REVIEW_ABS_MEDIAN_LOW <= abs_med < REVIEW_ABS_MEDIAN_HIGH:
-        return "review_candidate", f"n_other_cruise={int(n_other_cruise)}, abs(median)={abs_med:.1f}m in [{REVIEW_ABS_MEDIAN_LOW},{REVIEW_ABS_MEDIAN_HIGH})m"
-
-    if abs_med < REVIEW_ABS_MEDIAN_LOW and pd.notna(other_cruise_rmse) and other_cruise_rmse >= HIGH_VARIANCE_RMSE:
-        return "high_variance_review", f"median={other_cruise_med:.1f}m < {REVIEW_ABS_MEDIAN_LOW}m, RMSE={other_cruise_rmse:.1f}m >= {HIGH_VARIANCE_RMSE}m"
-
-    return "keep", "no significant bias or variance detected"
+    evidence = pd.Series({
+        "file_prefix": None if file_rules.empty else file_rules.iloc[0]["reason_prefix"],
+        "cruise_prefix": None if cruise_rules.empty else cruise_rules.iloc[0]["reason_prefix"],
+        "abs_file_median": abs(other_file_med) if pd.notna(other_file_med) else np.nan,
+        "abs_median": abs(other_cruise_med) if pd.notna(other_cruise_med) else np.nan,
+        "median": other_cruise_med,
+        "rmse": other_cruise_rmse,
+        "n_other_cruise": n_other_cruise,
+    })
+    return first_match(evidence, RECOMMENDATION_RULES, ("keep", "no significant bias or variance detected"))
 
 
 def apply_recommendations(

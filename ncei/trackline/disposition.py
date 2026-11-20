@@ -66,6 +66,7 @@ import pyarrow.dataset as ds
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+from _common.file_disposition import DispositionRule, apply_rules, first_match
 from _common.file_io import atomic_write_parquet, atomic_write_text
 from _common.singlebeam_bias import nmad
 NCEI_ROOT = REPO_ROOT / "ncei"
@@ -257,28 +258,50 @@ def elt18_pattern(
     return candidate * signed_median > 0 and abs(signed_median) >= LARGE_UNAPPLIED_BIAS_M
 
 
+DEFAULT_DISPOSITION = ("keep_raw", "no_application_or_insufficient_evidence")
+
+
+HARD_QC_RULES = (
+    DispositionRule("reject", lambda row: bool(row.hard_qc_backward_time), "backward_time_steps"),
+    DispositionRule("reject", lambda row: bool(row.hard_qc_zero_cells), "zero_valid_depth_cells"),
+)
+
+
+def crossover_disposition_rules(applied_col, gate_col, bias_col, above_threshold, threshold_reason):
+    return (
+        DispositionRule(
+            "flag_large_unapplied_bias",
+            lambda row: elt18_pattern(
+                bool(row[applied_col]), str(row[gate_col]), float(row[bias_col]),
+                int(row.n_crossovers), float(row.crossover_median_signed_diff_m),
+            ),
+            "large_refused_bias_crossover_consistent",
+        ),
+        DispositionRule("reject", above_threshold, threshold_reason),
+        DispositionRule(
+            "revert_to_raw",
+            lambda row: bool(row[applied_col])
+            and np.isfinite(row.crossover_post_median_abs_diff_m)
+            and np.isfinite(row.crossover_raw_median_abs_diff_m)
+            and row.crossover_post_median_abs_diff_m > row.crossover_raw_median_abs_diff_m,
+            "applied_but_post_worse_than_raw",
+        ),
+        DispositionRule("correct", lambda row: bool(row[applied_col]), "applied_improves_or_stays_low"),
+    )
+
+
+def regional_disposition_rules(threshold):
+    return (*HARD_QC_RULES, *crossover_disposition_rules(
+        "step23_applied", "step23_gate_reason", "step23_candidate_bias_m",
+        lambda row: int(row.n_crossovers) >= NMIN_CROSSOVERS
+        and np.isfinite(row.crossover_post_median_abs_diff_m)
+        and row.crossover_post_median_abs_diff_m > threshold,
+        "post_correction_misfit_above_3x_region_nmad",
+    ))
+
+
 def disposition_row(row: pd.Series, threshold: float) -> tuple[str, str]:
-    if bool(row["hard_qc_backward_time"]):
-        return "reject", "backward_time_steps"
-    if bool(row["hard_qc_zero_cells"]):
-        return "reject", "zero_valid_depth_cells"
-    if elt18_pattern(
-        bool(row["step23_applied"]),
-        str(row["step23_gate_reason"]),
-        float(row["step23_candidate_bias_m"]),
-        int(row["n_crossovers"]),
-        float(row["crossover_median_signed_diff_m"]),
-    ):
-        return "flag_large_unapplied_bias", "large_refused_bias_crossover_consistent"
-    post = float(row["crossover_post_median_abs_diff_m"])
-    raw = float(row["crossover_raw_median_abs_diff_m"])
-    if int(row["n_crossovers"]) >= NMIN_CROSSOVERS and np.isfinite(post) and post > threshold:
-        return "reject", "post_correction_misfit_above_3x_region_nmad"
-    if bool(row["step23_applied"]) and np.isfinite(post) and np.isfinite(raw) and post > raw:
-        return "revert_to_raw", "applied_but_post_worse_than_raw"
-    if bool(row["step23_applied"]):
-        return "correct", "applied_improves_or_stays_low"
-    return "keep_raw", "no_application_or_insufficient_evidence"
+    return first_match(row, regional_disposition_rules(threshold), DEFAULT_DISPOSITION)
 
 
 def build_quality_region(
@@ -354,14 +377,8 @@ def build_quality_region(
             }
         )
     quality = pd.DataFrame(rows, columns=QUALITY_COLUMNS[:-2])
-    dispositions = []
-    reasons = []
-    for _, row in quality.iterrows():
-        disposition, reason = disposition_row(row, threshold)
-        dispositions.append(disposition)
-        reasons.append(reason)
-    quality["disposition"] = dispositions
-    quality["reason"] = reasons
+    actions = apply_rules(quality, regional_disposition_rules(threshold), DEFAULT_DISPOSITION)
+    quality[["disposition", "reason"]] = actions
     if misfits:
         tallies = pd.Series({track: values["n_crossovers"] for track, values in misfits.items()})
         audit_tallies = track_stats["n_crossovers"]
