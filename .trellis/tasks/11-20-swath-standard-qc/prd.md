@@ -1,0 +1,66 @@
+# 多波束源修复与标准质控
+
+父任务：`11-12-swath-streaming-rebuild`（全量 L2 已完成，核对见其 `result.md`“全量产品核对”与 `spec_audit.md`）。用户 2026-11-20：修复处理不好的数据，质量控制按标准方式做。
+
+## 问题
+
+现行 L2（`ncei/derived/swath_rebuild_20261112/`）只用声呐/归档旗标、深度范围与导航坐标合法性选点，逐航次取 1′ 中位数。与公开汇编做法（Becker et al. 2009 SRTM30_PLUS；Tozer et al. 2019 SRTM15+；GMRT；Jakobsson et al. 2020 IBCAO v4；Dorschel et al. 2022 IBCSO v2；Le Deunf et al. 2020 综述）相比缺三类工作：源版本与旗标的正确读取、测深级自动清理与导航检查、航次/文件级跨源一致性核查。已确认的问题：同格式原始/`p` 处理版重复计入（约 25 航次）；GSF `GSF_IGNORE_PING` 不生效；原始 KMALL 按填充字节读旗标；78 failed 航次中有可修的读取错误；52 个 format_overlap 航次是同 ping 的原始/处理版；留一残差显示 44 个航次 NMAD > 100 m，局部千米级粗差（导航或时间错位形态）。
+
+## 方法与设置（主代理 2026-11-20 定）
+
+### 阶段 1：源修复（解码与选版）
+
+1. **版本选择**取代 `format_overlap` 阻断。同一声呐的同一 ping 存在多个版本时只取一个，优先级：MB-System 处理输出（文件名 `p.mbNN`、`.ed`、MB57/MB59 处理格式）与明确的处理版 GSF（目录或文件名含 PROCESSED/level_01 等，按实际归档核实）> 原始采集文件。判定“同一 ping”用源 ping 时间（容差按 NA176 的 1 μs 实例取毫秒级以内）与声呐/目录身份，不按格式号整段丢弃；低优先级版本只保留优先版本未覆盖的 ping。双系统同步测量（不同声呐）不是重复。逐航次记录各版本被采用/被替代的 ping 数。
+2. **旗标**：GSF 整 ping ignore 生效；KMALL 只有在文件含 MB-System 扩展/编辑数据报时才读填充字节旗标，原始 KMALL 按 detectionType/qualityFactor。两项在 MB-System 新环境中修补（见下 E）。
+3. **读取修复**：`-nan` 文本；MB84 按 XTF 头 NavUnits 决定是否需要 `.prj`（度制不加载投影，米制无 `.prj` 仍失败）；导航键重复按源记录顺序绑定，测深、旗标、导航全同才去重；U0 单束非有限深度按束排除而非整文件失败；空测深记录不使整文件失败（`mblist` 修补或按记录跳过）。MB121 内存破坏：在 AddressSanitizer 构建上定位首个越界写，有可验证的最小修补才采用，否则保持 failed 并单列。
+4. **归档编辑**：同名 `.esf` 且 `.par` 指明启用、对应的文件未被处理版替代时，按 (ping 时间, 束号) 施加 ESF 编辑；已有处理版时不重复施加。
+5. **导航检查**（IBCSO v2 Stage A；mbclean `-Z/-P` 的同类检查）：除现有非有限、越界、(0,0) 外，增加相邻 ping 隐含速度检查，上限暂定 40 km/h（研究船航速 10–17 kn 之上留余量；导航跳点的隐含速度通常高出数量级）。逐文件记录被拒 ping 数与速度分布，阈值在试运行后按分布复核。
+6. **测深级自动清理**（MB-System mbclean，编辑写入临时目录的 ESF，按 (ping 时间, 束号) 施加，不写原文件目录）。参数不凭经验拍定：用已有“原始/人工编辑”成对文件（NBP0001 MB41↔MB43 `.ed`、EW0202 MB183↔`p`、NA176 MB58↔处理版 GSF、DG2301_Leg4 KMALL↔GSF、AMAT02RR MB56↔MB57 等）作参照，比较 mbclean 在原始版上的剔除与人工编辑的一致程度（人工剔除束的召回、被误剔的 good 束比例）及对 1′ 格中位数的影响，选定一组深度分档参数后固定。处理版文件不再跑 mbclean。
+7. **格值附加字段**：每个 (航次|文件, 格) 保留 q25/q75（或 IQR）、点数，供不确定度与分层使用（IBCSO 做法）。
+
+### 阶段 2：文件/航次级跨源质控
+
+8. 流式运行在航次格之外写**文件格**（filekey × cell，与 JAMSTEC `file_cells_1min` 同类），以便按文件处置。
+9. 逐文件计算与“其他航次”留一中位数、与 JAMSTEC 主验证格的重叠残差：中位数、均值、NMAD、std、|r| P95、实测对参照斜率与相关系数、重叠格数（Becker et al. 2009 p.363 的斜率/均值/std 三项为文献依据）。GEBCO 及任何全球模型不进入筛选（项目规定）。
+10. 处置沿用 JAMSTEC 05→06a→06b 的结构：统计生成 exclude/review 候选，规则表定案，`exclude` 文件不进入质控后航次格；迭代至候选集稳定（Becker 约五轮，本项目上限两到三轮）。阈值的出处与取值在实施前由主代理写入本文件，不由实现代理自定。
+    草案（主代理 2026-11-20，阶段 2 数据出来后按分布复核再定稿）：尺度取 IHO S-44 6.1.0 Order 2 的 95% 垂直不确定度 TVU(d) = √(1² + (0.023·d)²) m（4,000 m 约 92 m，1,000 m 约 23 m）。两套独立测量差值的 95% 容许为 √2·TVU(d)。
+    - (文件, 格) 级：与 ≥2 个其他航次的留一中位数相比 |r| > 2√2·TVU(d) 的文件格标记为不一致，不进入质控后格值（对应 Becker 逐点标记，约 1.4% 的规模）。
+    - 文件级：重叠 ≥ 20 格时，|中位 r| > TVU(d) 为系统偏差候选；不一致格占比 ≥ 50%（中位数崩溃点）为整文件排除候选；介于 5%（两套 Order 2 数据的期望不一致率）与 50% 之间且集中成段者列待审，按时间段给出证据图。
+    - JAMSTEC 现行 500 m/50 m 常数与深度无关，对 RR2301 一类局部粗差（中位 11 m、P75 1,056 m）不敏感，故不直接沿用；在同一数据上并列报告两套规则的结果。
+11. 格级分层与权重沿用 JAMSTEC 07 的 A/B/C 定义。
+
+### 阶段 3：接入交付
+
+12. 质控后航次格并入多波束分支格（新轮次目录），`quality-policy`、`validation-cells` 生成带轮次标签的严格多波束层，`global-grid` 生成 `global_grid_1min_r3`，manifest 记输入 SHA-256，按 `docs/数据产品规范与下游接入.md` 第 6 节通知登记的下游（通知前与用户确认）。
+
+声速重算、吃水/升沉、潮汐：深水 1′ 验证用途下量级为米到十米（spec_audit.md 表），不统一施加；逐源记录可得的处理元数据（如 GSF TIDE_COMPENSATED），≤200 m 格标注垂直基准未统一。
+
+### 运行
+
+阶段 1–2 代码定稿后全量重跑（全部受支持航次，新输出根 `ncei/derived/swath_rebuild_<date>/`，不覆盖 20261112 产品），从固定提交的独立工作树运行，32 workers，估 5–7 天；data2 余量 300 GB 停止线不变。
+
+## 分工
+
+| 负责人 | 范围 | 写入 |
+| --- | --- | --- |
+| E（pi k3.1-pro） | 第 2 项与第 3 项中的 MB-System 部分（GSF ignore ping、KMALL 旗标来源、mblist 空测深记录、MB121 ASan 定位） | `ncei/derived/mbsystem_environments/<新版本>/`、本目录 `mbsystem_patch.md` |
+| P（codex） | 第 1、3（Python 部分）、4、5、7、8 项及 mbclean 的调用与 ESF 施加机制（默认关闭，参数由研究定） | `ncei/swath/`、`_common/mbsystem.py`、`_common/tests/` 中 swath 测试、`ncei/swath/README.md`、本目录 `implementation.md` |
+| 主代理 | 第 6 项参数研究、第 9–12 项规格与阈值、验收、全量启动、记录 | |
+
+## 完成核对
+
+- 阶段 1：所列失败类别逐类在样本上恢复或给出保持 failed 的证据；EW0202、AMAT02RR、NA176、NBP0001、DG2301_Leg4、DA0301、CC_BlockA00 的版本/旗标结果符合规格；不受新规则影响的航次（NT05-06、HNRO07RR、RR0913）L2 与 20261112 逐值相同或差异逐项归因；`python -m unittest discover _common/tests` 通过。
+- 阶段 2：文件处置表、质控前后对照（格数、残差分布），尾部航次（RR2301、KIWI07RR、M32L5、KN155、MB15 航次）的处置有记录。
+- 阶段 3：严格层与 r3 manifest 齐全。
+
+## 状态
+
+- 2026-11-20：任务创建，规格如上。
+- 2026-11-20：派出 E = paseo agent 512775b3（pi k3.1-pro）做 MB-System 修补，P = paseo agent 1b02c467（codex gpt-6.2-sol，full-access）做 `ncei/swath` 改动；工作区 wks_2e2040b3fe9c7d48。第 10 项阈值草案写入。下一步：E/P 回报后主代理核对，P 的 mbclean 机制就绪后主代理做第 6 项参数研究，然后定稿全量重跑。
+- 2026-11-20 选版规则（答复 P）：同目录同 ping，`p` 版 > 非 p；`.ed` 层数多 > 少；AMAT02RR `stemp.mb57` > `stem.mb57` > `stem_raw.all.mb56`。同名跨格式且无处理标记（CC_BlockA00 XTF↔GSF）：转换版有编辑/改正证据（人工或滤波旗标、GSF 处理参数或 tide_corrector）则取转换版（`processed_evidence`），否则取原始声呐文件（转换版记 `conversion`）；CC_BlockA00 为浅水，按两版同 ping 深度差与 GSF 元数据实测后定。不同声呐/目录不合并。新一轮显式 `--output-root`。
+- 2026-11-20 P 回报：读取修复、选版、ESF、速度检查与格产品已接入，现用环境兼容核对进行中（NT05-06 86 格）。按 P 的提示向 E 补充要求：GSF ignore ping 只把声束置为已标记，ping 记录、时间与导航必须保留在导航与 U3 列表中，否则选版会用原始版补回被编辑排除的 ping；DA0301 8 个 ignore ping 为核对样本。
+- 2026-11-20 P 实测 CC_BlockA00：`CC203-2052.gsf` 为 TIDE_COMPENSATED=YES、DEPTH_CALCULATION=CORRECTED、TIDAL_DATUM=UNKNOWN，tide_corrector −0.83 m，含人工 F=5，判 processed_evidence。该航次为浅水且潮汐基准未知，交付时须标注垂直基准未知。mbclean CLI 已接通（`--mbclean-arg` 可重复；参数研究配 `--no-version-selection --no-archive-esf --max-navigation-speed-kmh 0`），第 6 项研究待 P 阶段 1 核对完成、代码固定后开始。
+- 2026-11-20 P：三个对照航次关闭新增筛选后 23 列逐值相同；选版样本 EW0202 40/40、AMAT02RR 166/166、NA176 14/14、DG2301_Leg4 9/9、NBP0001 24/24、RR0901 8/8 通过；KN145L4 归档 ESF 可施加，MB41 样本净选入 10,983→11,113；mbclean 临时 ESF 可施加。CC_BlockA00 的 XTF/GSF 同 ping 时间差 200–312 ms，1 ms 规则未能去重。主代理定：同目录同词干文件即为同测线版本，低优先版落在优先版首末 ping 区间内的 ping 视为被替代；不同词干仍按逐 ping 时间匹配。
+- 2026-11-20 P：CC_BlockA00 两例 XTF 各只解出首 ping，比 GSF 首 ping 早 203/312 ms，严格区间下各留 1 ping。主代理定：同词干替代区间两端各放宽 1 s（CLI 参数，默认 1 s）；要求统计 221 个度制 XTF 的解出 ping 比例，读不全者不计为恢复，该航次以 GSF 为准。KN145L4 ESF：恢复 547、剔除 413、速度剔除 4，净增 130。KN161L06 p 文件读回 27,121 good，其余 9 文件待 E 的空测深记录修补。
+- 2026-11-20 E 完成（`mbsystem_patch.md`）：GSF ignore ping 保留记录与导航、DA0301 U0 移除 1,350 束；KMALL 无 #XMB 时按厂家字段，DG2301 4,608/4,608 一致；无测深记录不再退出 9（KN161L06 导航 254 行，NMC2023 零声束）；12 样本 48/48 逐字节相同。MB121 在 ASan 下完整解码、未定位越界，不纳入修补，相关文件保持 failed。正式环境 `+readfix` 的创建命令先后对 E 与主代理被权限层拒绝，待用户执行 `/tmp/claude-1001/-mnt-data2-00-Data-ship/62cb49ef-24ee-4f16-adf1-6405a78a1032/scratchpad/make_readfix_env.sh`（克隆现用环境、复制 /tmp/claude-mbsystem-patch/work 源码、构建、回归）。P：Python 88 项测试通过；现用环境恢复 AT43-02 6,449 格、steppingstones2005 29,876 格、DRFT04RR 14,519 格；等正式环境做最终核对。
+- 2026-11-20 P：CC_BlockA00 221 个度制 XTF 共 2,982,976 个 type-2 测深包，现用 mblist 只解出 77,225 行导航（2.589%；55 文件 0、141 文件 1、14 文件完整、207 文件短读），两行负时间标无效排除，状态 decoded_partial。主代理定：decoded_partial 文件的声束不进入 L2，该航次以 GSF 为准（CC061-1601 采用 9,232、CC203-2052 采用 2 个 GSF ping，1 s 放宽下各替代 XTF 1 ping）。92 项单测通过。
