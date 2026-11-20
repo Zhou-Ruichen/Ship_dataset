@@ -61,6 +61,7 @@ REPO_ROOT = ROOT_DIR.parent           # ship/
 from .quality_inputs import read_parquet_schema, repo_path
 from .run_labels import suffix_for_run
 
+from _common.cell_merge import merge_cells as merge_file_cells
 from _common.file_io import atomic_write_parquet, atomic_write_text
 from _common.script_utils import markdown_table, setup_logging
 
@@ -394,39 +395,37 @@ def merge_branch(
         0,
     ).astype(np.int64)
 
-    g = raw.groupby("cell_id", sort=False)
-    agg = g.agg(
-        branch=("branch", "first"),
-        lon_bin=("lon_bin", "first"),
-        lat_bin=("lat_bin", "first"),
-        lon_center=("lon_center", "first"),
-        lat_center=("lat_center", "first"),
-        n_track_cells=("median_depth_m", "size"),
-        n_tracks=("track_id", "nunique"),
-        n_points_pass_total=("n_points_pass", "sum"),
-        n_unique_triples_total=("n_unique_triples", "sum"),
-        median_depth_m=("median_depth_m", "median"),
-        mean_of_track_medians=("median_depth_m", "mean"),
-        std_of_track_medians=("median_depth_m", lambda s: s.std(ddof=1) if len(s) > 1 else np.nan),
-        min_track_median=("median_depth_m", "min"),
-        max_track_median=("median_depth_m", "max"),
-        n_source_ncei_nc=("_n_source_ncei_nc", "sum"),
-        n_source_ncei_xyz=("_n_source_ncei_xyz", "sum"),
-        n_source_mrar_zhoushuai=("_n_source_mrar_zhoushuai", "sum"),
-        n_completeness_nc_xyz_intersect=("_n_completeness_nc_xyz_intersect", "sum"),
-        n_completeness_xyz_only=("_n_completeness_xyz_only", "sum"),
-        n_completeness_nc_only=("_n_completeness_nc_only", "sum"),
-        n_instrument_singlebeam=("_n_instrument_singlebeam", "sum"),
-        n_instrument_multibeam=("_n_instrument_multibeam", "sum"),
-        manual_review_track_cell_count=("_manual_review_flag_i", "sum"),
-        manual_review_unique_triples=("_manual_review_unique_triples", "sum"),
-    )
+    out = merge_file_cells(
+        raw,
+        value_col="median_depth_m",
+        id_cols={"n_tracks": "track_id"},
+        row_count="n_track_cells",
+        sort=False,
+        std=lambda values: values.std(ddof=1) if len(values) > 1 else np.nan,
+        extra_aggs={
+            "branch": ("branch", "first"),
+            "lon_bin": ("lon_bin", "first"),
+            "lat_bin": ("lat_bin", "first"),
+            "lon_center": ("lon_center", "first"),
+            "lat_center": ("lat_center", "first"),
+            "n_points_pass_total": ("n_points_pass", "sum"),
+            "n_unique_triples_total": ("n_unique_triples", "sum"),
+            "min_track_median": ("median_depth_m", "min"),
+            "max_track_median": ("median_depth_m", "max"),
+            "n_source_ncei_nc": ("_n_source_ncei_nc", "sum"),
+            "n_source_ncei_xyz": ("_n_source_ncei_xyz", "sum"),
+            "n_source_mrar_zhoushuai": ("_n_source_mrar_zhoushuai", "sum"),
+            "n_completeness_nc_xyz_intersect": ("_n_completeness_nc_xyz_intersect", "sum"),
+            "n_completeness_xyz_only": ("_n_completeness_xyz_only", "sum"),
+            "n_completeness_nc_only": ("_n_completeness_nc_only", "sum"),
+            "n_instrument_singlebeam": ("_n_instrument_singlebeam", "sum"),
+            "n_instrument_multibeam": ("_n_instrument_multibeam", "sum"),
+            "manual_review_track_cell_count": ("_manual_review_flag_i", "sum"),
+            "manual_review_unique_triples": ("_manual_review_unique_triples", "sum"),
+        },
+    ).rename(columns={"median": "median_depth_m", "mean": "mean_of_track_medians", "std": "std_of_track_medians"})
+    out["iqr_of_track_medians"] = out.pop("q75") - out.pop("q25")
 
-    q = g["median_depth_m"].quantile([0.25, 0.75]).unstack(level=-1)
-    q.columns = ["q25", "q75"]
-    agg["iqr_of_track_medians"] = q["q75"] - q["q25"]
-
-    out = agg.reset_index()
     out["duplicate_ratio_cell"] = np.where(
         out["n_points_pass_total"] > 0,
         1.0 - out["n_unique_triples_total"] / out["n_points_pass_total"],
@@ -563,9 +562,6 @@ def merge_branch(
     return out, summary
 
 
-# ---------------------------------------------------------------------------
-# Output writing / reporting
-# ---------------------------------------------------------------------------
 def write_partitioned_cells(df: pd.DataFrame, target_dir: Path, *, overwrite: bool) -> None:
     if target_dir.exists():
         if not overwrite:
