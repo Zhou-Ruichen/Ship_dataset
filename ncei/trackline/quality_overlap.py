@@ -19,6 +19,7 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 ROOT_DIR = SCRIPT_DIR.parent          # ncei/
 REPO_ROOT = ROOT_DIR.parent           # ship/
 
+from _common.overlap_residuals import mad_raw, residuals_to_cell_reference, safe_quantile, safe_rmse
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
 from _common.script_utils import ensure_columns, markdown_table, setup_logging
 
@@ -295,29 +296,6 @@ def source_overlap_paths(run_label: str) -> dict[str, Path]:
 # ---------------------------------------------------------------------------
 # Generic statistics helpers
 # ---------------------------------------------------------------------------
-def safe_quantile(values: pd.Series, q: float) -> float:
-    s = pd.to_numeric(values, errors="coerce").dropna()
-    if s.empty:
-        return float("nan")
-    return float(s.quantile(q))
-
-
-def safe_rmse(values: pd.Series) -> float:
-    s = pd.to_numeric(values, errors="coerce").dropna()
-    if s.empty:
-        return float("nan")
-    arr = s.to_numpy(dtype=np.float64)
-    return float(np.sqrt(np.mean(arr * arr)))
-
-
-def safe_mad(values: pd.Series) -> float:
-    s = pd.to_numeric(values, errors="coerce").dropna()
-    if s.empty:
-        return float("nan")
-    med = float(s.median())
-    return float((s - med).abs().median())
-
-
 def summarize_residual_distribution(sub: pd.DataFrame) -> dict[str, float | int]:
     if sub.empty:
         return {
@@ -541,7 +519,10 @@ def make_branch_residuals(
         "branch_cell_duplicate_ratio_cell",
         "branch_cell_manual_review_any",
     ]
-    joined = left.merge(branch_cells[right_cols], on=join_cols, how="inner", validate="many_to_one")
+    joined = residuals_to_cell_reference(
+        left, branch_cells[right_cols], "track_cell_median_depth_m", "branch_cell_median_depth_m",
+        cell_cols=join_cols, how="inner", validate="many_to_one", residual_col="residual_m",
+    )
 
     if joined.empty:
         logger.warning("%s: no residual rows after join", branch)
@@ -553,7 +534,6 @@ def make_branch_residuals(
     if (pd.to_numeric(joined["branch_cell_n_track_cells"], errors="coerce") < 2).any():
         raise ValueError(f"{branch}: single-track cells entered residual analysis")
 
-    joined["residual_m"] = joined["track_cell_median_depth_m"] - joined["branch_cell_median_depth_m"]
     joined["abs_residual_m"] = joined["residual_m"].abs()
     joined["analysis_version"] = OVERLAP_VERSION
 
@@ -611,7 +591,7 @@ def summarize_tracks(residuals: pd.DataFrame) -> pd.DataFrame:
                 "n_unique_triples_total": int(n_unique),
                 "median_residual_m": med,
                 "mean_residual_m": float(sub["residual_m"].mean()),
-                "mad_residual_m": safe_mad(sub["residual_m"]),
+                "mad_residual_m": mad_raw(sub["residual_m"]),
                 "iqr_residual_m": float(q75 - q25) if np.isfinite(q75) and np.isfinite(q25) else float("nan"),
                 "rmse_residual_m": safe_rmse(sub["residual_m"]),
                 "p95_abs_residual_m": safe_quantile(sub["abs_residual_m"], 0.95),
@@ -1218,7 +1198,10 @@ def make_pair_overlap(
 ) -> tuple[pd.DataFrame, dict[str, int | bool]]:
     left = prefix_branch_columns(left_cells, "left")
     right = prefix_branch_columns(right_cells, "right")
-    joined = left.merge(right, on="cell_id", how="inner", validate="one_to_one")
+    joined = residuals_to_cell_reference(
+        left, right, "left_median_depth_m", "right_median_depth_m",
+        how="inner", validate="one_to_one", residual_col="residual_m",
+    )
     n_total_overlap = int(len(joined))
     if n_total_overlap == 0:
         raise ValueError(f"{pair_label}: no cross-branch overlap cells found")
@@ -1281,7 +1264,7 @@ def make_pair_overlap(
             "right_lat_band_10deg": joined["right_lat_band_10deg"],
         }
     )
-    out["residual_m"] = out["left_median_depth_m"] - out["right_median_depth_m"]
+    out["residual_m"] = joined["residual_m"]
     out["abs_residual_m"] = out["residual_m"].abs()
     out["cross_analysis_version"] = CROSS_OVERLAP_VERSION
 

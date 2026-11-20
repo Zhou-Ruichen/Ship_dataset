@@ -50,6 +50,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from _common.overlap_residuals import mad_raw, residuals_to_cell_reference, safe_rmse
 from _common.script_utils import setup_logging
 
 from ._paths import PROJECT_ROOT
@@ -187,10 +188,9 @@ def compute_residuals(
          "n_file_cells", "n_cruises_guess"],
     ].copy()
 
-    merged = fc_overlap.merge(cell_ref, on="cell_id", how="left")
-
-    merged["residual_depth_m"] = (
-        merged["median_depth_m_positive_down"] - merged["median_depth_file_balanced"]
+    merged = residuals_to_cell_reference(
+        fc_overlap, cell_ref, "median_depth_m_positive_down", "median_depth_file_balanced",
+        residual_col="residual_depth_m",
     )
     merged["residual_elev_m"] = (
         merged["median_elev_m"] - merged["median_elev_file_balanced"]
@@ -209,9 +209,9 @@ def _bias_agg_dict():
         "residual_depth_m_median": ("residual_depth_m", lambda x: x.median()),
         "residual_depth_m_mean": ("residual_depth_m", "mean"),
         "residual_depth_m_std": ("residual_depth_m", "std"),
-        "residual_depth_m_mad": ("residual_depth_m", lambda x: (x - x.median()).abs().median()),
+        "residual_depth_m_mad": ("residual_depth_m", mad_raw),
         "residual_depth_m_iqr": ("residual_depth_m", lambda x: x.quantile(0.75) - x.quantile(0.25)),
-        "residual_depth_m_rmse": ("residual_depth_m", lambda x: np.sqrt((x ** 2).mean())),
+        "residual_depth_m_rmse": ("residual_depth_m", lambda values: safe_rmse(values, pandas_reduction=True)),
         "residual_depth_m_p05": ("residual_depth_m", lambda x: x.quantile(0.05)),
         "residual_depth_m_p95": ("residual_depth_m", lambda x: x.quantile(0.95)),
         "abs_residual_depth_m_median": ("residual_depth_m", lambda x: x.abs().median()),

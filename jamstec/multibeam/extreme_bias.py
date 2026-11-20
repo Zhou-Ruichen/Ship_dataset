@@ -42,6 +42,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from _common.overlap_residuals import (
+    leave_one_group_out_residuals,
+    residual_stats,
+    residuals_to_cell_reference,
+)
 from _common.script_utils import setup_logging
 
 from ._paths import PROJECT_ROOT
@@ -169,62 +174,20 @@ def compute_residuals(
     """Compute residual A, B, C for candidate file-cells."""
     logger.info(f"  Computing residuals for {len(candidate_fc):,} candidate file-cells...")
 
-    # A: residual to all cell median
-    cell_ref = cells[["cell_id", "median_depth_file_balanced"]].copy()
-    work = candidate_fc.reset_index(drop=True).copy()
-    merged = work.merge(cell_ref, on="cell_id", how="left")
-    merged["residual_to_all_cell_median"] = (
-        merged["median_depth_m_positive_down"] - merged["median_depth_file_balanced"]
+    depth_col = "median_depth_m_positive_down"
+    ref_col = "median_depth_file_balanced"
+    merged = residuals_to_cell_reference(
+        candidate_fc.reset_index(drop=True), cells[["cell_id", ref_col]], depth_col, ref_col,
+        residual_col="residual_to_all_cell_median",
     )
-
-    # B & C: need all file-cells in candidate cells
-    candidate_cell_ids = set(work["cell_id"].unique())
-    fc_in_cells = all_fc[all_fc["cell_id"].isin(candidate_cell_ids)].copy()
-    logger.info(f"  File-cells in candidate cells: {len(fc_in_cells):,}")
-
-    # Build lookup: cell_id -> DataFrame of file-cells
-    cell_groups = {cid: group for cid, group in fc_in_cells.groupby("cell_id")}
-
-    # Build candidate lookup: cell_id -> list of (position, cruise, file, depth)
-    cand_by_cell: dict[str, list] = {}
-    for pos in range(len(work)):
-        row = work.iloc[pos]
-        cid = row["cell_id"]
-        if cid not in cand_by_cell:
-            cand_by_cell[cid] = []
-        cand_by_cell[cid].append(
-            (pos, row["cruise_id_guess"], row["file_id"], row["median_depth_m_positive_down"])
-        )
-
-    other_cruise_resid = np.full(len(merged), np.nan)
-    other_file_resid = np.full(len(merged), np.nan)
-
-    processed = 0
-    for cell_id, cand_list in cand_by_cell.items():
-        if cell_id not in cell_groups:
-            continue
-        cell_fc = cell_groups[cell_id]
-        all_depths = cell_fc["median_depth_m_positive_down"].values
-        all_cruises = cell_fc["cruise_id_guess"].values
-        all_files = cell_fc["file_id"].values
-
-        for cand_pos, own_cruise, own_file, own_depth in cand_list:
-            # Other cruise median
-            other_cruise_mask = all_cruises != own_cruise
-            if other_cruise_mask.any():
-                ref_med = np.median(all_depths[other_cruise_mask])
-                other_cruise_resid[cand_pos] = own_depth - ref_med
-
-            # Other file median
-            other_file_mask = all_files != own_file
-            if other_file_mask.any():
-                ref_med = np.median(all_depths[other_file_mask])
-                other_file_resid[cand_pos] = own_depth - ref_med
-
-        processed += 1
-        if processed % 5000 == 0:
-            logger.info(f"    Processed {processed}/{len(cand_by_cell)} cells")
-
+    references = all_fc.loc[all_fc["cell_id"].isin(merged["cell_id"])]
+    logger.info(f"  File-cells in candidate cells: {len(references):,}")
+    other_cruise_resid = leave_one_group_out_residuals(
+        merged, depth_col, "cruise_id_guess", reference=references,
+    )["residual"]
+    other_file_resid = leave_one_group_out_residuals(
+        merged, depth_col, "file_id", reference=references,
+    )["residual"]
     merged["residual_to_other_cruise_median"] = other_cruise_resid
     merged["residual_to_other_file_median"] = other_file_resid
 
@@ -237,24 +200,7 @@ def compute_residuals(
 
 
 def _residual_stats(series: pd.Series, prefix: str) -> dict:
-    """Compute median, MAD, RMSE for a residual series."""
-    s = series.dropna()
-    if len(s) == 0:
-        return {
-            f"{prefix}_median": np.nan,
-            f"{prefix}_mad": np.nan,
-            f"{prefix}_rmse": np.nan,
-            f"{prefix}_p05": np.nan,
-            f"{prefix}_p95": np.nan,
-        }
-    med = s.median()
-    return {
-        f"{prefix}_median": med,
-        f"{prefix}_mad": (s - med).abs().median(),
-        f"{prefix}_rmse": float(np.sqrt((s**2).mean())),
-        f"{prefix}_p05": s.quantile(0.05),
-        f"{prefix}_p95": s.quantile(0.95),
-    }
+    return {f"{prefix}_{name}": value for name, value in residual_stats(series).items()}
 
 
 def aggregate_file_audit(

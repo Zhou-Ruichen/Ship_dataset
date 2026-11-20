@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from .overlap_residuals import nmad
+
 
 def weighted_median(values: pd.Series, weights: pd.Series) -> float:
     order = np.argsort(values.to_numpy(dtype=float), kind="mergesort")
@@ -12,14 +14,6 @@ def weighted_median(values: pd.Series, weights: pd.Series) -> float:
     sorted_weights = weights.to_numpy(dtype=float)[order]
     cutoff = sorted_weights.sum() / 2.0
     return float(sorted_values[np.searchsorted(np.cumsum(sorted_weights), cutoff, side="left")])
-
-
-def nmad(values: pd.Series | np.ndarray) -> float:
-    array = np.asarray(values, dtype=float)
-    if len(array) == 0:
-        return float("nan")
-    center = np.median(array)
-    return float(1.4826 * np.median(np.abs(array - center)))
 
 
 def bias_decision(residuals: pd.Series, weights: pd.Series) -> tuple[float, float, bool, str]:
