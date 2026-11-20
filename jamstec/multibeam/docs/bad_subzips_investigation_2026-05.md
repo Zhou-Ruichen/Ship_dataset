@@ -6,8 +6,9 @@
 > contribute is too small to justify the recovery work.
 
 This file is a discoverability breadcrumb sitting next to the
-auto-generated `bad_subzips.txt`. The txt file is rewritten by
-`code/02_check_subzips.sh` on every Step 02 run, so any header note
+auto-generated `bad_subzips.txt`. The current
+`python -m jamstec.multibeam extract` command runs
+`source/check_subzips.sh`, which rewrites the txt file, so any header note
 inside it would be wiped — this sidecar persists across re-runs.
 
 ## TL;DR

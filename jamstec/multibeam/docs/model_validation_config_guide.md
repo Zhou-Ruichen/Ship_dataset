@@ -1,7 +1,11 @@
 # Model Validation Configuration Guide
 
+> **Archived analysis**: The `analysis/` script and commands below record the
+> completed Step 08 analysis. The script is no longer in the working tree;
+> recover it through [`docs/code_archive.md`](../../../docs/code_archive.md).
+
 Configuration file: `configs/gridded_products_validation.yaml`
-Script: `analysis/08_validate_gridded_products_against_ship_cells.py`
+Archived script: `analysis/08_validate_gridded_products_against_ship_cells.py`
 
 ---
 

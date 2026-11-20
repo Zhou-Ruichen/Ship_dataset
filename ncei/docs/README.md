@@ -1,207 +1,96 @@
-# NCEI Trackline Data — Singlebeam Pipeline
+# NCEI 文档索引
 
-NCEI Marine Trackline Geophysical Data ingestion + cell-level quality
-products. Started as a flat-XYZ archive note; rebuilt by task
-`.trellis/tasks/archive/2026-05/05-11-singlebeam-integration`
-(PR-A through PR-G, May 2026), now packaged as `python -m ncei.trackline`.
+处理命令以各包指南为准：[`ncei/trackline/README.md`](../trackline/README.md)、
+[`ncei/swath/README.md`](../swath/README.md) 和
+[`ncei/download/README.md`](../download/README.md)。交付层、轮次和下游接入规则见
+[`docs/数据产品规范与下游接入.md`](../../docs/数据产品规范与下游接入.md)。
 
-## Pipeline at a glance
+本目录的 53 个跟踪文件分为现行说明与历史阶段报告。历史报告保留生成时的路径、
+脚本名、数字和运行状态，不随后续运行改写；归档代码按
+[`docs/code_archive.md`](../../docs/code_archive.md) 恢复。下表日期取报告头部，
+未写日期的文件取首次入库日期。
 
-| Step | Command (`python -m ncei.trackline ...`) | Output |
-|---|---|---|
-| 01 | `01` / `manifest` | `manifests/trackline_source_manifest.parquet` (7,400 rows; R2 sb/mb classifier) |
-| 02 | `02` / `standardize-nc` | `derived/singlebeam/points_raw/<id>__nc.parquet` (1,850 tracks) |
-| 03 | `03` / `standardize-xyz` | `derived/{singlebeam,multibeam}/points_raw/<id>__xyz.parquet` (5,382 tracks, sb+mb routed) |
-| 04 | `04` / `clean-mrar` | `archive/zhoushuai_processed_M/{bathymetry_points,land_mask}.parquet` (113.4M rows cleaned) |
-| 05 | `05` / `point-qc` (Step 03A) | `derived/{branch}/points_checked/*.parquet` + entry manifest |
-| 06 | `06` / `supplementary-qc` (Step 03B) | supplementary manifest + intersect divergence audit |
-| 07 | `07` / `file-cells` (Step 04A) | `derived/{branch}/file_cells_1min/*.parquet` (per-track 1-arcmin cells) |
-| 08 | `08` / `merge-cells` (Step 04B) | `derived/{branch}/cells_1min/` (hive-partitioned merged cells) |
-| 09–10, 12 | `quality-policy` (Steps 05A/05B/06B) | within/cross-branch residuals + `derived/quality_flags_1min/cell_quality_flags_1min.parquet` (23.6M cells, 31 cols) |
-| 13 | `13` / `validation-cells` (Step 07B) | `derived/validation_cells_1min/` (5 final products) |
+## 现行说明
 
-Step 06A policy exploration is archived; production applies the frozen rules
-through `quality-policy`.
-
-The regional/global singlebeam chain, global grid, static MGD77T, FAA and
-source-correction commands run through the same dispatcher. The 19 current
-commands and their inputs are listed in `ncei/trackline/README.md`;
-`python -m ncei.trackline --help` lists the dispatcher entries. The streaming
-round-2 swath chain is `python -m ncei.swath {census,run,points,coverage}`.
-
-Run the trackline chain from repo root via `python -m ncei.trackline <command>` (stage numbers work as aliases). Commands accepting `--run-label full` retain the `--confirm-full` gate. The frozen analyses (Step 08 pack 14–22, 27, 29) and completed seamount-candidate delivery were removed from the working tree after archival; their reports and products remain available, and the source is recoverable at commit `1900142`.
-
-## Three branches (do not collapse)
-
-Per spec §13.6 / §18.8 / §19:
-
-| branch | source | n cells (Step 04B) | branch_role | use |
-|---|---|---:|---|---|
-| `singlebeam` | NCEI nc + xyz, R2 pred=sb | 14,611,054 | `supplementary_coverage` | primary fill + supplementary coverage |
-| `multibeam_ncei` | NCEI xyz, R2 pred=mb (incl. AUV Sentry) | 5,960 | `multibeam_supplement` | strict primary candidate |
-| `regional_mrar` | 周帅-provided M.rar processed | 9,019,383 | `regional_experiment` | sensitivity / experiment only, NEVER primary |
-
-M.rar stays **distinct** from `multibeam_ncei` even though both are
-multibeam-class — different sign conventions (pre-PR-F: nc/xyz
-positive-down vs M.rar negative-down) and different provenance opacity.
-
-## 5 final validation products (Step 07B)
-
-Under `derived/validation_cells_1min/`:
-
-| product | rows | source mix |
-|---|---:|---|
-| `strict_primary_multibeam_cells.parquet` | 2,398,774 | JAMSTEC 2,394,115 + NCEI mb 4,659 (0 cell_id overlap) |
-| `expanded_primary_ship_cells.parquet` | 2,732,689 | strict + sb high-conf gap-fill |
-| `supplementary_singlebeam_cells.parquet` | 12,277,633 | sb supplementary coverage |
-| `regional_mrar_experiment_cells.parquet` | 9,019,383 | all mrar, sensitivity-only |
-| `validation_cell_catalog.parquet` | 24,029,705 | long-format catalog |
-
-Source precedence is **fixed** (§19.2):
-```
-JAMSTEC mb  >  NCEI mb (strict primary)  >  NCEI sb high-confidence (expanded primary fill)
-regional_mrar → always regional_experiment (NEVER primary, NEVER expanded primary)
-```
-
-## Quality tiers (Step 06A audit + Step 06B enforce)
-
-| candidate_tier | weight range | n cells (full) |
-|---|---|---:|
-| `high_confidence` | 0.85–1.0 | ~2.5M (NCEI mb 293 + JAMSTEC A 1.5M + NCEI sb high 100k) |
-| `medium_confidence` | 0.55–0.75 | ~700k |
-| `low_confidence` | 0.25–0.35 | ~11.9M |
-| `review_or_sensitivity_only` | 0.10–0.30 | ~11.3M |
-
-16 enforced rules + 1 invariant (manual_review_not_exclusion) live in
-`ncei/trackline/config/quality_policy_enforced_rules.tsv`. The calibration
-tables remain explicit inputs under
-`ncei/derived/quality_policy_calibration_1min/`.
-
-## Key conventions (pinned in spec §13–§19)
-
-- **cell_id** = `f"1min_{lat_bin}_{lon_bin}"` with non-negative bins
-  `floor((lon+180)/cell_deg)`, `floor((lat+90)/cell_deg)`. Shared with
-  JAMSTEC pipeline.
-- **depth sign**: `depth_m_positive_down` (PR-F universal clip ±11,500m;
-  M.rar raw was negative-down, flipped in cleaning).
-- **dedup convention**: exact-float equality on `(lon, lat, depth)`
-  triples. Audit-time rounded triples are NOT production.
-- **AUV Sentry**: 8 mb cells with dup_ratio > 0.5; downweight to 0.55
-  with `auv_sentry_flag=True` + `source_risk_class='auv_sentry_highdup'`.
-  Never excluded, never get a separate `branch_role`.
-- **manual_review_flag**: **NEVER** excludes or upgrades a cell on its
-  own (enforced as invariant in Step 06B).
-- **Weight scales NOT rescaled**: JAMSTEC legacy ∈ {0.4, 0.7, 1.0} and
-  NCEI Step 06B ∈ [0.1, 0.95] coexist in validation products; downstream
-  Step 11 chooses how to combine.
-
-## Source data
-
-Raw inputs (all under `archive/` or upstream paths, all gitignored):
-
-- `tracklines_nc/*.nc` — 2,018 MGD77+ per-track NetCDF files (PR-C ingest)
-- `tracklines_xyz/*.xyz` — 5,382 per-track XYZ files (PR-C ingest)
-- `archive/zhoushuai_processed_M/*.txt` — 3 quadrant TSVs from M.rar
-  (113.4M total points; PR-C → PR-F cleaning)
-- `archive/sunmingzhi_singlebeam_xyz/singlebeam.xyz` — legacy flat XYZ
-  (114.5M points; superseded by per-track ingest)
-- `NCEI_singlebeam_tracks_raw_2018files.zip` — original 2,018-file
-  archive (matches a subset of singlebeam.xyz; see commit history)
-
-## Step 08 publication pack (v1.0)
-
-Global gridded-product validation results, frozen at commit `b376f95`
-(2026-05-28):
-
-- [`step08_final_global_validation_report.md`](step08_final_global_validation_report.md)
-  — Stage 6 cross-stage final report (policy stance).
-- [`publication_ready_step08_summary.md`](publication_ready_step08_summary.md)
-  — outward-facing summary (metrics, bootstrap CIs, attribution, figure index).
-- [`model_ranking_uncertainty_report.md`](model_ranking_uncertainty_report.md)
-  — paired cluster block bootstrap CIs and ranking stability.
-- [`step08_gapfill_error_structure_report.md`](step08_gapfill_error_structure_report.md)
-  — gap-fill RMSE attribution by quality tier / depth / region.
-
-Method spec: `.trellis/spec/backend/step08_publication_pack.md` (removed from
-the working tree in commit `37bb180`; read it there via
-`git show 37bb180:.trellis/spec/backend/step08_publication_pack.md`).
-Machine-readable artifacts (gitignored) land under
-`derived/model_validation_1min_step08_pub/{a_ranking_uncertainty,b_pub_tables,c_gapfill_structure,d_figures,summary}/`.
-
-## Provenance / further reading
-
-- Task PRD: `.trellis/tasks/archive/2026-05/05-11-singlebeam-integration/prd.md`
-- Spec sections: `.trellis/spec/backend/pipeline-design-decisions.md`
-  §13 (Step 04A) → §19 (Step 07B) — spec tree restructured in `37bb180`;
-  read the frozen sections via
-  `git show 37bb180:.trellis/spec/backend/pipeline-design-decisions.md`
-- Cross-cutting contracts: `.trellis/spec/backend/data-contracts.md`
-  (same commit)
-- Source-attribution evidence (NCEI_multibeam → JAMSTEC rename):
-  `docs/experiments/2026-05_dataset-source-attribution.md`
-- M.rar provenance / cleaning: `archive/zhoushuai_processed_M/SOURCE.md`
-- Reference paper:
-  `ncei/docs/On the accuracy evaluation and correction of global single-beam depths.pdf`
-
-## Document status groups
-
-Docs in this directory split into three groups. "Current product
-description" documents are the authority for a released or frozen product;
-"historical stage reports" record one finished run and are not updated;
-"external literature" is reference material.
-
-### Current product descriptions
-
-| Document | Describes |
+| 文件 | 用途 |
 |---|---|
-| `README.md` | this index |
-| `../trackline/README.md` | current 19-command trackline/MGD77T package guide |
-| `../swath/README.md` | current streaming swath L2, on-demand points and rebuild guide |
-| `../download/README.md` | current download/resume/verify guide |
-| `trackline_source_manifest_schema.md` | L3 per-column semantics |
-| `trackline_source_manifest_report.md` | L3 generation report |
-| `step03_point_quality_check_report.md` | points_checked manifest (authoritative generation record) |
-| `step07a_validation_cell_preflight_report.md`, `step07b_validation_cells_report.md` | strict_primary generation record (manifest backfill basis) |
-| `step08_final_global_validation_report.md` | v1.0 frozen validation report (policy stance) |
-| `publication_ready_step08_summary.md` | v1.0 outward-facing summary |
-| `model_ranking_uncertainty_report.md` | v1.0 bootstrap CIs + ranking stability |
-| `step08_gapfill_error_structure_report.md` | v1.0 gap-fill RMSE attribution |
-| `step10_sb_interpolation_holdout_report.md` | holdout evidence behind spec §3 |
-| `step10_global_sb_final_product_report.md`, `step10_global_sb_products_report.md` | 25/26/30 global products |
-| `step15_mb_round2_processing.md` | round-2 three-layer set (merge pending review) |
-| `step16_mbbdb_value_ranking.md` | download order lists |
-| `product_completion_table.tsv`, `product_anomaly_summary.tsv`, `strict_primary_weighted_vs_unweighted_summary.tsv` | summary tables |
+| `README.md` | 本目录索引，区分现行说明与冻结的运行报告。 |
+| [`trackline_source_manifest_schema.md`](trackline_source_manifest_schema.md) | L3 航线来源清单的逐列语义、键和枚举约定。 |
 
-### Historical stage reports
+## 历史阶段报告与参考资料
 
-One run each, kept as records; not updated on later runs:
+### Step 01–04：来源清单与标准化
 
-- Standardization era: `singlebeam_standardization_report.md`,
-  `xyz_standardization_report.md`, `mrar_cleaning_report.md`
-- L1/L2 design + runs: `step03b_supplementary_checks_report.md`,
-  `step04_aggregation_design_audit.md`, `step04a_file_cells_1min_report.md`,
-  `step04b_cells_1min_merge_report.md`
-- Overlap/quality-policy era: `step05a_source_specific_overlap_bias_report.md`,
-  `step05b_cross_branch_overlap_audit_report.md` (+ `_sample`),
-  `step06a_quality_policy_calibration_report.md` (+ `_sample`),
-  `step06b_cell_quality_flags_report.md` (+ `_sample`),
-  `step06b_quality_policy_rule_review.md`, `step06b_semantic_lock_report.md`
-- Step 07 sample run: `step07b_validation_cells_report_sample.md`
-- Step 08 intermediate runs: `strict_primary_global_validation_report{,_full_strict_primary}.md`,
-  `expanded_primary_global_validation_report{,_full_expanded_primary}.md`,
-  `strict_primary_full_validation_audit_report.md`,
-  `stage4_expanded_primary_validation_audit_report.md`,
-  `step08_preflight_report_{full_strict_primary,full_expanded_primary,smoke}.md`,
-  `step08_smoke_validation_report_smoke.md`,
-  `step08_non_primary_diagnostics_report_stage5_non_primary.md`
-- Six-region prototype chain: `step09_sb_track_bias_report.md`,
-  `step09_true_crossover_audit_report.md`, `step10_sb_network_bias_report.md`,
-  `step10_sb_track_quality_report.md`
-- Round-2 decision chain: `step10_screening_methods_survey.md`,
-  `step11_archive_gap_report.md`, `step12_channel_inventory.md`,
-  `step13_mbbdb_crosswalk.md`, `step14_next_step_decision_memo.md`,
-  `step17_tier_a_processing.md` (in-progress skeleton, tier-A loop)
+| Step | 日期 | 文件 | 用途 |
+|---|---|---|---|
+| 01 | 2026-05-19 | [`trackline_source_manifest_report.md`](trackline_source_manifest_report.md) | 来源清单生成、仪器分类和深度符号审计记录。 |
+| 02 | 2026-05-19 | [`singlebeam_standardization_report.md`](singlebeam_standardization_report.md) | NetCDF 单波束点表标准化运行与字段核对。 |
+| 03 | 2026-05-19 | [`xyz_standardization_report.md`](xyz_standardization_report.md) | XYZ 来源标准化及单波束/多波束分流结果。 |
+| 04 | 2026-05-19 | [`mrar_cleaning_report.md`](mrar_cleaning_report.md) | M.rar 清理、深度符号转换和陆域掩膜产品记录。 |
 
-### External literature
+### Step 03A–07B：点质检、格网与验证格
 
-- `On the accuracy evaluation and correction of global single-beam depths.pdf`
+| Step | 日期 | 文件 | 用途 |
+|---|---|---|---|
+| 03A | 2026-05-20 | [`step03_point_quality_check_report.md`](step03_point_quality_check_report.md) | `points_checked` 与入口清单的生成记录。 |
+| 03B | 2026-05-20 | [`step03b_supplementary_checks_report.md`](step03b_supplementary_checks_report.md) | 补充点质检、来源交集和分歧审计。 |
+| 04 | 2026-05-20 | [`step04_aggregation_design_audit.md`](step04_aggregation_design_audit.md) | 1′ 聚合设计、字段定义和去重口径审计。 |
+| 04A | 2026-05-20 | [`step04a_file_cells_1min_report.md`](step04a_file_cells_1min_report.md) | 逐航线/文件 1′ 格聚合运行结果。 |
+| 04B | 2026-05-20 | [`step04b_cells_1min_merge_report.md`](step04b_cells_1min_merge_report.md) | 单波束、多波束和 MRAR 分支格合并结果。 |
+| 05A | 2026-05-21 | [`step05a_source_specific_overlap_bias_report.md`](step05a_source_specific_overlap_bias_report.md) | 分支内逐来源重叠残差与偏差汇总。 |
+| 05B | 2026-05-21 | [`step05b_cross_branch_overlap_audit_report.md`](step05b_cross_branch_overlap_audit_report.md) | 分支间共址格深度差和重叠覆盖审计。 |
+| 06A | 2026-05-21 | [`step06a_quality_policy_calibration_report.md`](step06a_quality_policy_calibration_report.md) | 候选质量规则的校准审计，不是规则执行结果。 |
+| 06B | 2026-05-21 | [`step06b_cell_quality_flags_report.md`](step06b_cell_quality_flags_report.md) | 冻结质量规则的格级执行结果与统计。 |
+| 06B | 2026-05-22 | [`step06b_quality_policy_rule_review.md`](step06b_quality_policy_rule_review.md) | 候选质量规则执行前的逐条审核。 |
+| 06B | 2026-05-22 | [`step06b_semantic_lock_report.md`](step06b_semantic_lock_report.md) | 质量规则语义冻结及审核修订记录。 |
+| 07A | 2026-05-22 | [`step07a_validation_cell_preflight_report.md`](step07a_validation_cell_preflight_report.md) | 验证格输入预检、产品设计与候选格数。 |
+| 07B | 2026-05-21 | [`step07b_validation_cells_report.md`](step07b_validation_cells_report.md) | 五类验证格产品及来源优先级的生成记录。 |
+
+### Step 08：全球地形产品验证 v1.0
+
+| Step | 日期 | 文件 | 用途 |
+|---|---|---|---|
+| 08 | 2026-05-26 | [`step08_preflight_report_smoke.md`](step08_preflight_report_smoke.md) | 冒烟运行的输入、schema 和配置预检。 |
+| 08 | 2026-05-26 | [`step08_smoke_validation_report_smoke.md`](step08_smoke_validation_report_smoke.md) | 小样本模型验证运行及安全检查。 |
+| 08 | 2026-05-26 | [`step08_preflight_report_full_strict_primary.md`](step08_preflight_report_full_strict_primary.md) | strict-primary 全量运行的输入与配置预检。 |
+| 08 | 2026-05-26 | [`strict_primary_global_validation_report.md`](strict_primary_global_validation_report.md) | strict-primary 全量模型验证指标和检查。 |
+| 08 | 2026-05-26 | [`strict_primary_global_validation_report_full_strict_primary.md`](strict_primary_global_validation_report_full_strict_primary.md) | 同一次 strict-primary 全量运行按运行名保存的报告副本。 |
+| 08 | 2026-05-27 | [`strict_primary_full_validation_audit_report.md`](strict_primary_full_validation_audit_report.md) | strict-primary 全量结果的独立计数与日志核对。 |
+| 08 | 2026-05-26 | [`step08_preflight_report_full_expanded_primary.md`](step08_preflight_report_full_expanded_primary.md) | expanded-primary 全量运行的输入与配置预检。 |
+| 08 | 2026-05-26 | [`expanded_primary_global_validation_report_full_expanded_primary.md`](expanded_primary_global_validation_report_full_expanded_primary.md) | expanded-primary 全量模型验证指标和检查。 |
+| 08 | 2026-05-26 | [`expanded_primary_global_validation_report.md`](expanded_primary_global_validation_report.md) | strict 与 expanded 的覆盖和误差对照。 |
+| 08 | 2026-05-27 | [`stage4_expanded_primary_validation_audit_report.md`](stage4_expanded_primary_validation_audit_report.md) | expanded-primary 全量结果及严格层对照审计。 |
+| 08 | 2026-05-27 | [`step08_non_primary_diagnostics_report_stage5_non_primary.md`](step08_non_primary_diagnostics_report_stage5_non_primary.md) | 补充单波束与区域 MRAR 的非主层覆盖诊断。 |
+| 08 | 2026-05-27 | [`step08_final_global_validation_report.md`](step08_final_global_validation_report.md) | 跨阶段最终报告、模型排序与产品使用口径。 |
+| 08 | 2026-05-27 | [`product_completion_table.tsv`](product_completion_table.tsv) | strict-primary 全量运行的产品状态和完整性汇总表。 |
+| 08 | 2026-05-27 | [`product_anomaly_summary.tsv`](product_anomaly_summary.tsv) | 五个全球产品的误差分层与异常摘要表。 |
+| 08 | 2026-05-27 | [`strict_primary_weighted_vs_unweighted_summary.tsv`](strict_primary_weighted_vs_unweighted_summary.tsv) | strict-primary 加权与未加权误差指标对照表。 |
+| 08 | 2026-05-27 | [`model_ranking_uncertainty_report.md`](model_ranking_uncertainty_report.md) | 模型排序的成对聚块 bootstrap 区间与稳定性。 |
+| 08 | 2026-05-27 | [`step08_gapfill_error_structure_report.md`](step08_gapfill_error_structure_report.md) | 单波束补格误差的层级、深度和区域归因。 |
+| 08 | 2026-05-27 | [`publication_ready_step08_summary.md`](publication_ready_step08_summary.md) | 对外摘要、交叉核对和图表索引。 |
+
+### Step 09–17：单波束全球产品与 round-2 决策
+
+| Step | 日期 | 文件 | 用途 |
+|---|---|---|---|
+| 09 | 2026-09-02 | [`step09_sb_track_bias_report.md`](step09_sb_track_bias_report.md) | 六区域航线偏差及三组对照实验。 |
+| 09 | 2026-09-02 | [`step09_true_crossover_audit_report.md`](step09_true_crossover_audit_report.md) | 六区域真实单波束交叉差计算与核对。 |
+| 10 | 2026-09-02 | [`step10_global_sb_products_report.md`](step10_global_sb_products_report.md) | 全球航线偏差、改正规格和交叉差产品记录。 |
+| 10 | 2026-09-02 | [`step10_sb_track_quality_report.md`](step10_sb_track_quality_report.md) | 航线处置、拒收臂和改正对照结果。 |
+| 10 | 2026-09-02 | [`step10_global_sb_final_product_report.md`](step10_global_sb_final_product_report.md) | 全球单波束最终 r2 产品及处置应用记录。 |
+| 10 | 2026-09-03 | [`step10_sb_interpolation_holdout_report.md`](step10_sb_interpolation_holdout_report.md) | GMT 插值留出试验与单波束增量价值对照。 |
+| 10 | 2026-09-03 | [`step10_sb_network_bias_report.md`](step10_sb_network_bias_report.md) | 交叉网常数偏移对照；含 2026-09-13 下游平差增补。 |
+| 10 | 2026-09-03 | [`step10_screening_methods_survey.md`](step10_screening_methods_survey.md) | 船测筛选方法、质量标准和当时链路的差距调研。 |
+| 11 | 2026-09-03 | [`step11_archive_gap_report.md`](step11_archive_gap_report.md) | NCEI 归档缺口与后续获取范围盘点。 |
+| 12 | 2026-09-03 | [`step12_channel_inventory.md`](step12_channel_inventory.md) | 全球船测水深下载渠道及访问结果盘点。 |
+| 13 | 2026-09 | [`step13_mbbdb_crosswalk.md`](step13_mbbdb_crosswalk.md) | NCEI MBBDB 目录与本地航次的增量对照。 |
+| 14 | 2026-09-03 | [`step14_next_step_decision_memo.md`](step14_next_step_decision_memo.md) | round-2 获取、处理和质量边界的决策记录。 |
+| 15 | 2026-09 | [`step15_mb_round2_processing.md`](step15_mb_round2_processing.md) | 首批 24 个 round-2 航次的三层处理记录。 |
+| 16 | 2026-09 | [`step16_mbbdb_value_ranking.md`](step16_mbbdb_value_ranking.md) | MBBDB 增量航次下载价值排序与首批清单。 |
+| 17 | 2026-09 | [`step17_tier_a_processing.md`](step17_tier_a_processing.md) | A 档 178 航次处理骨架及当时运行状态；现行全量链见 swath 指南。 |
+
+### 外部参考
+
+| 日期 | 文件 | 用途 |
+|---|---|---|
+| 2026-05-11（入库） | [`On the accuracy evaluation and correction of global single-beam depths.pdf`](<On the accuracy evaluation and correction of global single-beam depths.pdf>) | 全球单波束深度精度评估与改正参考论文，非本仓运行报告。 |

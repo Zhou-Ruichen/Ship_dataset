@@ -29,8 +29,10 @@ commands are `extract`, `manifest`, `curate`, `standardize`, `point-qc`,
 `file-cells`, `merge-cells`, `quality` and `validation-cells`.
 
 `_common/` contains shared atomic writers, logging, classification, MB-System
-navigation parsing and scientific estimators; it is not a separate command-line
-package. See [`_common/README.md`](_common/README.md).
+navigation parsing and scientific estimators, plus the common one-arc-minute
+cell grid/aggregation and quality-control cores for overlap residuals, file
+disposition and cell tiers; it is not a separate command-line package. See
+[`_common/README.md`](_common/README.md).
 
 ## Main products and reading entry points
 
@@ -47,7 +49,7 @@ package. See [`_common/README.md`](_common/README.md).
 | Revised legacy FAA NetCDF | `ncei/derived/processing_revision_20261025/{legacy_faa,legacy_faa_additional}/` | FAA is mGal; missing and real zero values remain distinct. Row mapping links old/source/new indices. See each root's README. |
 | Source physical-correction states | `ncei/derived/processing_revision_20261025/source_corrections/` | Join trackline, FAA and swath state tables by their documented source keys; unknown states are not proof that a correction was absent. |
 | Historical round-2 swath products | `ncei/derived/mb_round2/` and `ncei/derived/processing_revision_20261025/swath/` | Historical three-layer sets and navigation revisions remain available at their recorded paths. |
-| Streaming swath rebuild | `ncei/derived/swath_rebuild_20261112/` | Full rebuild is running. Read only completed cruise checkpoints/products; the run root and resume contract are documented in `ncei/swath/README.md`. |
+| Streaming swath rebuild | `ncei/derived/swath_rebuild_20261112/` | Full rebuild finished on 2026-11-18: 1,875 `completed` / 78 `failed` / 52 `format_overlap` / 254 `no_usable_files`. Selection is limited to sonar/archive flags and basic range/navigation checks; known source-version duplication and flag issues are recorded in [`spec_audit.md`](.trellis/tasks/11-12-swath-streaming-rebuild/spec_audit.md). A new standard-QC round is in progress, so downstream users should not treat this product as a delivery layer yet. See `ncei/swath/README.md` for the run root and resume contract. |
 
 The downstream schema, round and notification contract is
 [`docs/数据产品规范与下游接入.md`](docs/数据产品规范与下游接入.md). Registered
