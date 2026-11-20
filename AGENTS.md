@@ -53,11 +53,10 @@ Read the relevant package README for input roots, output roots, full-run gates
 and resume contracts. JAMSTEC accepts `--project-root` before the command for an
 isolated project layout; swath accepts explicit data, raw and output roots.
 
-The remaining files under `ncei/code/` are legacy download scripts, retained
-only until the old zero-estimate-pool download ends. New download work uses
-`python -m ncei.download`; do not move or rename the legacy scripts while that
-download invokes them. Trackline, swath, JAMSTEC and frozen analysis scripts are
-not in `ncei/code/`; use `docs/code_archive.md` for historical paths.
+Download work uses `python -m ncei.download`. The legacy `ncei/code/` scripts
+are archived; use `docs/code_archive.md` for historical paths. Trackline, swath,
+JAMSTEC and frozen analysis scripts use the package entry points above or their
+archived paths.
 
 To check that a module merely imports, execute it from `/tmp` with `python -I`
 and `importlib`, adding the repository root explicitly inside the checker when

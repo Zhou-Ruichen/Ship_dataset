@@ -70,3 +70,4 @@ data2 只剩 1.3 TiB，装不下 Tier C。用户新申请 `/mnt/data1/pub/ship`�
 
 - 2026-11-12：零估计池追加与收尾派给 D = paseo agent 71b7c2ef（pi k3.1-pro）。
 - 2026-11-12 D 阶段 A 完成，主代理核对：队列 247 航次、1,374.6 GB（`order_zero_pool_queue.tsv`，tier Z，rank 空）；`zeropool-gapfill.service` active，首轮 diff 366,372 文件、186 航次、1,707.3 GB（远端实际体量）。未解析平台目录的 60 个航次全部是 Fugro 商业测量船（Supporter 18、Gauss 16、Equator 14 等），目录口径体量为 0 GB，平台树下没有可下文件，记为缺口；NF1906 列表失败，循环重列。下载后 data1 约余 3.05 TiB，接近 3 TiB 停止线，末段可能触发停止。`ncei.download` 已移植 `--raw-root`/`--queue-order`，18 项测试通过，副本对照 diff/sha256/merge 一致（`/tmp/download_check/phaseA/results.json`）。Tier C 记录已写。阶段 B 等循环结束。
+- 2026-11-20 D2 收尾完成：零估计池下载记录已写至 `ncei/derived/mb_round2/_runs/zeropool_download_record.md`；`ncei/code/` 四个旧脚本及 `__init__.py`、`README.md` 已归档，条目见 `.trellis/tasks/11-20-ship-declutter/research/archive_entries_D2.md`。下载器切换完成，重启使用 `python -m ncei.download run`，`--raw-root`/`--queue-order` 已移植。

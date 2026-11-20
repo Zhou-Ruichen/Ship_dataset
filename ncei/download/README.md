@@ -1,8 +1,8 @@
 # Resume a stopped round-2 download
 
-Run from `/mnt/data2/00-Data/ship`. Once the user approves switching and the
-old supervisor and its current worker have exited, reuse the Tier-B work
-directory:
+Run from `/mnt/data2/00-Data/ship`. Restart downloads with
+`python -m ncei.download run`; the legacy `ncei/code/` scripts are archived.
+To resume Tier-B, reuse its work directory:
 
 ```bash
 python -m ncei.download run \

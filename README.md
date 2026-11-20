@@ -119,7 +119,6 @@ ship/
 │   ├── download/             # ncei.download
 │   ├── trackline/            # ncei.trackline
 │   ├── swath/                # ncei.swath; streaming L2
-│   ├── code/                 # legacy download scripts only; remove after the old download ends
 │   ├── docs/                 # product guidance and historical reports
 │   ├── manifests/            # source identities and small inventories
 │   ├── derived/              # generated products, not tracked
@@ -132,9 +131,8 @@ ship/
 └── .trellis/                 # project specifications and task records
 ```
 
-The old download scripts under `ncei/code/` are retained only until the legacy
-zero-estimate-pool download ends. New work uses `ncei.download`; do not move or
-rename the legacy scripts while that download still invokes them.
+Download work uses `python -m ncei.download`. The legacy `ncei/code/` scripts
+are archived; see `docs/code_archive.md` for their last retained source commit.
 
 Frozen `ncei/analysis/` and JAMSTEC analysis code are no longer working-tree
 directories. Use [`docs/code_archive.md`](docs/code_archive.md) to recover source
