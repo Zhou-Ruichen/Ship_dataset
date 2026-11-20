@@ -53,6 +53,7 @@ from _common.overlap_residuals import mad_raw, residuals_to_cell_reference, safe
 from _common.script_utils import setup_logging
 
 from ._paths import PROJECT_ROOT
+from .read_file_cells import read_file_cells
 from .io import atomic_write_parquet, atomic_write_tsv, write_errors_tsv
 from .overlap_report import write_report
 
@@ -112,56 +113,6 @@ def get_output_paths(run_label: str, cell_size: str):
         "suspicious_cells_tsv": out_dir / "suspicious_cells.tsv",
         "report_path": out_dir / "overlap_bias_report.md",
     }
-
-
-def read_file_cells(
-    manifest_ok: pd.DataFrame,
-    logger: logging.Logger,
-) -> tuple[pd.DataFrame, list[dict]]:
-    """Read file-cell parquets listed in manifest_ok.
-
-    Returns (concatenated DataFrame, list of error dicts).
-    """
-    all_dfs = []
-    errors = []
-    total_rows = 0
-
-    for idx, (_, row) in enumerate(manifest_ok.iterrows()):
-        file_id = row["file_id"]
-        fc_path = ROOT_DIR / row["output_path"]
-
-        try:
-            if not fc_path.exists():
-                errors.append({
-                    "file_id": file_id,
-                    "error": f"file not found: {fc_path}",
-                })
-                logger.warning(f"  SKIP (not found): {fc_path}")
-                continue
-
-            df = pd.read_parquet(fc_path)
-            all_dfs.append(df)
-            total_rows += len(df)
-
-            if (idx + 1) % 500 == 0:
-                logger.info(f"  Read {idx + 1}/{len(manifest_ok)} files, {total_rows:,} file-cell rows")
-
-        except Exception as e:
-            errors.append({
-                "file_id": file_id,
-                "error": str(e),
-            })
-            logger.error(f"  ERROR reading {fc_path}: {e}")
-
-    logger.info(f"  Read complete: {len(all_dfs)}/{len(manifest_ok)} files, {total_rows:,} file-cell rows")
-
-    if not all_dfs:
-        return pd.DataFrame(), errors
-
-    fc = pd.concat(all_dfs, ignore_index=True)
-    logger.info(f"  Concatenated DataFrame: {len(fc):,} rows x {len(fc.columns)} columns")
-
-    return fc, errors
 
 
 def compute_residuals(
@@ -490,7 +441,7 @@ def main(argv: list[str] | None = None):
 
     # Step 1: Read file-cell parquets
     logger.info("Step 1: Reading file-cell parquets...")
-    fc, read_errors = read_file_cells(to_process, logger)
+    fc, _, read_errors = read_file_cells(to_process, ROOT_DIR, logger)
 
     if len(fc) == 0:
         logger.error("No file-cell data read. Aborting.")

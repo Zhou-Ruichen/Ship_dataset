@@ -43,6 +43,7 @@ from _common.overlap_residuals import leave_one_group_out_residuals, residual_st
 from _common.script_utils import setup_logging
 
 from ._paths import PROJECT_ROOT
+from .read_file_cells import read_file_cells
 from .io import atomic_write_parquet, atomic_write_tsv, write_errors_tsv
 from .rules import load_extreme_bias_rules
 from .extreme_bias_report import write_report
@@ -95,31 +96,6 @@ def get_output_paths(run_label: str, cell_size: str) -> dict:
         "actions_tsv": out_dir / "recommended_quality_actions.tsv",
         "report_path": out_dir / "extreme_bias_investigation_report.md",
     }
-
-
-def read_file_cells(manifest_ok: pd.DataFrame, logger: logging.Logger) -> pd.DataFrame:
-    all_dfs = []
-    errors = []
-    total_rows = 0
-    for idx, (_, row) in enumerate(manifest_ok.iterrows()):
-        fc_path = ROOT_DIR / row["output_path"]
-        try:
-            if not fc_path.exists():
-                errors.append({"file_id": row["file_id"], "error": f"not found: {fc_path}"})
-                continue
-            df = pd.read_parquet(fc_path, columns=FC_READ_COLUMNS)
-            all_dfs.append(df)
-            total_rows += len(df)
-            if (idx + 1) % 500 == 0:
-                logger.info(f"  Read {idx + 1}/{len(manifest_ok)} files, {total_rows:,} rows")
-        except Exception as e:
-            errors.append({"file_id": row["file_id"], "error": str(e)})
-            logger.error(f"  ERROR reading {fc_path}: {e}")
-    logger.info(f"  Read complete: {len(all_dfs)}/{len(manifest_ok)} files, {total_rows:,} rows")
-    if not all_dfs:
-        return pd.DataFrame(), errors
-    fc = pd.concat(all_dfs, ignore_index=True)
-    return fc, errors
 
 
 def select_candidates(
@@ -486,7 +462,9 @@ def main(argv: list[str] | None = None):
     logger.info("Reading file-cell parquets...")
     fc_manifest = pd.read_parquet(FC_MANIFEST_PQ)
     fc_manifest = fc_manifest[fc_manifest["status"] == "ok"].copy()
-    all_fc, read_errors = read_file_cells(fc_manifest, logger)
+    all_fc, _, read_errors = read_file_cells(
+        fc_manifest, ROOT_DIR, logger, columns=FC_READ_COLUMNS, missing_label="not found",
+    )
 
     if len(all_fc) == 0:
         logger.error("No file-cell data read.")

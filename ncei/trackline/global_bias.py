@@ -9,8 +9,6 @@ regional_mrar and GEBCO are not read.
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,11 +18,11 @@ from matplotlib.colors import LogNorm
 import numpy as np
 import pandas as pd
 import pyarrow.dataset as ds
-import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-from _common.file_io import atomic_write_parquet, atomic_write_text
+from _common.file_io import atomic_write_parquet
+from _common.io_manifest import write_product_manifest
 NCEI_ROOT = REPO_ROOT / "ncei"
 from _common.singlebeam_bias import bias_decision
 MANIFEST_PATH = NCEI_ROOT / "manifests/trackline_source_manifest.parquet"
@@ -243,7 +241,7 @@ def write_manifest(biases: pd.DataFrame, n_files: int, n_rows: int) -> None:
         "gebco": "not used",
         "randomness": "none",
     }
-    atomic_write_text(json.dumps(payload, indent=2) + "\n", PRODUCT_MANIFEST_PATH)
+    write_product_manifest(PRODUCT_MANIFEST_PATH, payload)
 
 
 def main(argv: list[str] | None = None) -> int:

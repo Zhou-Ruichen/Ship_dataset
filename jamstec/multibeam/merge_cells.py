@@ -45,6 +45,7 @@ from _common.file_io import atomic_write_df, write_errors_tsv
 from _common.script_utils import setup_logging
 
 from ._paths import PROJECT_ROOT
+from .read_file_cells import read_file_cells
 from .io import atomic_write_parquet
 from .merge_statistics import merge_file_cells
 
@@ -100,75 +101,6 @@ def get_run_paths(run_label: str, cell_size: str):
 # ---------------------------------------------------------------------------
 # Merge logic
 # ---------------------------------------------------------------------------
-def read_file_cells(
-    manifest_ok: pd.DataFrame,
-    logger: logging.Logger,
-) -> tuple[pd.DataFrame, list[dict], list[dict]]:
-    """Read all file-cell parquets listed in manifest_ok.
-
-    Returns:
-        (concatenated DataFrame, list of manifest entries, list of error dicts)
-    """
-    all_dfs = []
-    manifest_entries = []
-    errors = []
-    total_rows = 0
-
-    for idx, (_, row) in enumerate(manifest_ok.iterrows()):
-        file_id = row["file_id"]
-        fc_path = ROOT_DIR / row["output_path"]
-
-        entry = {
-            "file_id": file_id,
-            "input_path": row["output_path"],
-            "n_cells_in": 0,
-            "n_points_in": 0,
-            "status": "ok",
-            "notes": "",
-        }
-
-        try:
-            if not fc_path.exists():
-                entry["status"] = "error"
-                entry["notes"] = f"file not found: {fc_path}"
-                errors.append(entry.copy())
-                manifest_entries.append(entry)
-                logger.warning(f"  SKIP (not found): {fc_path}")
-                continue
-
-            df = pd.read_parquet(fc_path)
-            n_cells = len(df)
-            n_pts = int(df["n_points"].sum()) if n_cells > 0 else 0
-
-            entry["n_cells_in"] = n_cells
-            entry["n_points_in"] = n_pts
-
-            all_dfs.append(df)
-            total_rows += n_cells
-
-            if (idx + 1) % 500 == 0:
-                logger.info(f"  Read {idx + 1}/{len(manifest_ok)} files, {total_rows:,} file-cell rows")
-
-            manifest_entries.append(entry)
-
-        except Exception as e:
-            entry["status"] = "error"
-            entry["notes"] = str(e)
-            errors.append(entry.copy())
-            manifest_entries.append(entry)
-            logger.error(f"  ERROR reading {fc_path}: {e}")
-
-    logger.info(f"  Read complete: {len(all_dfs)}/{len(manifest_ok)} files, {total_rows:,} file-cell rows")
-
-    if not all_dfs:
-        return pd.DataFrame(), manifest_entries, errors
-
-    fc = pd.concat(all_dfs, ignore_index=True)
-    logger.info(f"  Concatenated DataFrame: {len(fc):,} rows x {len(fc.columns)} columns")
-
-    return fc, manifest_entries, errors
-
-
 def merge_cells(fc: pd.DataFrame, cell_size: str, logger: logging.Logger) -> pd.DataFrame:
     """Build file-balanced grid cells from the 04b input manifest."""
     logger.info(f"Merging {len(fc):,} file-cell rows into global cells...")
@@ -409,7 +341,7 @@ def main(argv: list[str] | None = None):
 
     # Step 1: Read file-cell parquets
     logger.info("Reading file-cell parquets...")
-    fc, manifest_entries, read_errors = read_file_cells(to_process, logger)
+    fc, manifest_entries, read_errors = read_file_cells(to_process, ROOT_DIR, logger, include_manifest_entries=True)
 
     if len(fc) == 0:
         logger.error("No file-cell data read. Aborting.")
