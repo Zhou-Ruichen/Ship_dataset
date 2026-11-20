@@ -12,12 +12,12 @@ _LON_BIN_SPAN = 21_601
 def compute_bins(lon, lat, cell_deg=CELL_SIZE_DEG, *, cells_per_degree=None, dtype=np.int64):
     """Return longitude and latitude bins; preserve the chosen rounding arithmetic."""
     if cells_per_degree is not None:
-        x_bin = (lon + 180.0) * cells_per_degree
-        y_bin = (lat + 90.0) * cells_per_degree
+        lon_bin = (lon + 180.0) * cells_per_degree
+        lat_bin = (lat + 90.0) * cells_per_degree
     else:
-        x_bin = (lon + 180.0) / cell_deg
-        y_bin = (lat + 90.0) / cell_deg
-    return np.floor(x_bin).astype(dtype), np.floor(y_bin).astype(dtype)
+        lon_bin = (lon + 180.0) / cell_deg
+        lat_bin = (lat + 90.0) / cell_deg
+    return np.floor(lon_bin).astype(dtype), np.floor(lat_bin).astype(dtype)
 
 
 def encode_cell_key(lon_bin, lat_bin, *, lon_span=_LON_BIN_SPAN):
@@ -28,8 +28,14 @@ def decode_cell_key(key, *, lon_span=_LON_BIN_SPAN):
     return key % lon_span, key // lon_span
 
 
-def cell_id_from_bins(lat_bin: pd.Series, lon_bin: pd.Series, cell_size: str = "1min") -> pd.Series:
-    return cell_size + "_" + lat_bin.astype(str) + "_" + lon_bin.astype(str)
+def cell_id_from_bins(
+    lat_bin: np.ndarray | pd.Series,
+    lon_bin: np.ndarray | pd.Series,
+    cell_size: str = "1min",
+) -> np.ndarray | pd.Series:
+    if isinstance(lat_bin, pd.Series):
+        return cell_size + "_" + lat_bin.astype(str) + "_" + lon_bin.astype(str)
+    return np.char.add(np.char.add(f"{cell_size}_", lat_bin.astype(str)), np.char.add("_", lon_bin.astype(str)))
 
 
 def cell_centers(lon_bin, lat_bin, cell_deg=CELL_SIZE_DEG, *, cells_per_degree=None):
@@ -51,7 +57,7 @@ def aggregate_points(
     *,
     cell_deg: float = CELL_SIZE_DEG,
     cell_size: str = "1min",
-    cells_per_degree: float | None = 60.0,
+    multiply_bins: bool = True,
     bin_dtype: type = np.int64,
     median_col: str = "median_depth_m",
     mean_col: str = "mean_depth_m",
@@ -63,9 +69,9 @@ def aggregate_points(
 ) -> pd.DataFrame:
     """Aggregate already selected soundings, preserving the requested depth schema.
 
-    Pass ``cells_per_degree=None`` to bin with division by ``cell_deg``.
-    Otherwise use ``cells_per_degree`` directly to preserve the rounding of
-    multiplication. ``duplicate_cols`` identifies exact point triples.
+    Pass ``multiply_bins=False`` to divide by ``cell_deg`` instead of
+    multiplying by its reciprocal. ``duplicate_cols`` identifies exact point
+    triples.
     """
     dedup_triples = duplicate_cols is not None
     geometry = ["cell_id", "lon_bin", "lat_bin", "lon_center", "lat_center"]
@@ -80,7 +86,8 @@ def aggregate_points(
     if points.empty:
         return pd.DataFrame(columns=columns)
 
-    coordinate_dtype = np.float64 if cells_per_degree is not None else None
+    cells_per_degree = 1.0 / cell_deg if multiply_bins else None
+    coordinate_dtype = np.float64 if multiply_bins else None
     lon = points["lon"].to_numpy(dtype=coordinate_dtype)
     lat = points["lat"].to_numpy(dtype=coordinate_dtype)
     depth = points["depth_m_positive_down"].to_numpy(dtype=coordinate_dtype)
@@ -141,4 +148,7 @@ def aggregate_points(
 
 def attach_constant_cols(cell_df: pd.DataFrame, *, columns: list[str], **constants) -> pd.DataFrame:
     """Append constant metadata and select the product's ordered schema."""
+    for column in columns:
+        if column not in cell_df and column not in constants:
+            raise ValueError(f"missing required output column: {column}")
     return cell_df.assign(**constants)[columns]

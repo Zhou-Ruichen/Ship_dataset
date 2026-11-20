@@ -5,6 +5,7 @@ import pandas as pd
 
 from _common.cells import (
     aggregate_points,
+    cell_id_from_bins,
     compute_bins,
     compute_lat_band,
     decode_cell_key,
@@ -34,7 +35,7 @@ class CellAggregationTest(unittest.TestCase):
 
     def test_jamstec_schema_and_additional_aggregations(self):
         result = aggregate_points(
-            self.points, cells_per_degree=None, bin_dtype=np.int32,
+            self.points, multiply_bins=False, bin_dtype=np.int32,
             median_col="median_depth_m_positive_down", mean_col="mean_depth_m_positive_down",
             count_col="n_points", std_fill=0.0, duplicate_cols=None, keep_quantiles=True,
             extra_aggs={"mean_elev_m": ("elev_m", "mean"), "n_date_nonnull": ("date_raw", "count")},
@@ -52,6 +53,9 @@ class CellAggregationTest(unittest.TestCase):
         lon_bin, lat_bin = compute_bins(np.array([-180.0, 180.0]), np.array([-90.0, 90.0]))
         decoded = decode_cell_key(encode_cell_key(lon_bin, lat_bin))
         np.testing.assert_array_equal(decoded, ([0, 21600], [0, 10800]))
+        np.testing.assert_array_equal(
+            cell_id_from_bins(lat_bin, lon_bin), ["1min_0_0", "1min_10800_21600"],
+        )
 
     def test_latitude_band_dtype_and_polar_cap(self):
         latitude = pd.Series([-90.0, -1.0, 90.0])
