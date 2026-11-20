@@ -73,23 +73,6 @@ TSV_MAX_ROWS = 10000
 # Quality tier classification
 # ---------------------------------------------------------------------------
 
-def classify_tier(row):
-    """A_tier: multi-cruise, multi-file-cell, low spread, sufficient points."""
-    if (
-        row["n_cruises_guess"] >= 2
-        and row["n_file_cells"] >= 2
-        and row["iqr_depth_between_file_cells"] <= 50
-        and row["n_points_total"] >= 100
-    ):
-        return "A_tier"
-    if (
-        row["n_points_total"] >= 50
-        and row["range_depth_file_cell"] <= 500
-    ):
-        return "B_tier"
-    return "C_tier"
-
-
 TIER_WEIGHT = {"A_tier": 1.0, "B_tier": 0.7, "C_tier": 0.4}
 
 

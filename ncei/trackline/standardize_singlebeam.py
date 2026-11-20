@@ -60,7 +60,7 @@ ROOT_DIR = SCRIPT_DIR.parent
 REPO_ROOT = ROOT_DIR.parent  # ship/
 
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
-from _common.script_utils import setup_logging
+from _common.script_utils import markdown_table, setup_logging
 
 from .point_coordinates import normalize_lon, sanitize_lat
 
@@ -446,27 +446,6 @@ def load_filtered_manifest(manifest_path: Path, logger: logging.Logger) -> pd.Da
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def markdown_table(df: pd.DataFrame, max_rows: int = 20) -> list[str]:
-    if len(df) == 0:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-    for _, row in preview.iterrows():
-        vals = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, float):
-                vals.append(f"{val:.3f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
 def make_report(
     manifest_df: pd.DataFrame,
     errors: list[dict],
@@ -494,18 +473,18 @@ def make_report(
             lines.append("")
             lines.append("## Errors")
             lines.append("")
-            lines.extend(markdown_table(pd.DataFrame(errors), max_rows=20))
+            lines.extend(markdown_table(pd.DataFrame(errors), max_rows=20, decimals=3))
         return "\n".join(lines)
 
     lines.append("## Source completeness counts")
     lines.append("")
     sc = manifest_df.groupby("source_completeness", dropna=False).size().reset_index(name="tracks")
-    lines.extend(markdown_table(sc))
+    lines.extend(markdown_table(sc, max_rows=20, decimals=3))
 
     lines.append("## Depth-sign-raw counts")
     lines.append("")
     ds_sign = manifest_df.groupby("depth_sign_raw", dropna=False).size().reset_index(name="tracks")
-    lines.extend(markdown_table(ds_sign))
+    lines.extend(markdown_table(ds_sign, max_rows=20, decimals=3))
 
     lines.append("## Field availability")
     lines.append("")
@@ -515,7 +494,7 @@ def make_report(
         "has_gobs": int(manifest_df["has_gobs"].sum()),
         "has_faa": int(manifest_df["has_faa"].sum()),
     }
-    lines.extend(markdown_table(pd.DataFrame([field_row])))
+    lines.extend(markdown_table(pd.DataFrame([field_row]), max_rows=20, decimals=3))
 
     lines.append("## Geometry / depth ranges")
     lines.append("")
@@ -531,7 +510,7 @@ def make_report(
         "depth_min_overall": float(manifest_df["depth_min"].min()),
         "depth_max_overall": float(manifest_df["depth_max"].max()),
     }
-    lines.extend(markdown_table(pd.DataFrame([stats])))
+    lines.extend(markdown_table(pd.DataFrame([stats]), max_rows=20, decimals=3))
 
     if manifest_df["has_time"].any():
         with_time = manifest_df[manifest_df["has_time"]]
@@ -542,7 +521,7 @@ def make_report(
             "time_min_overall": str(with_time["time_min"].min()),
             "time_max_overall": str(with_time["time_max"].max()),
         }
-        lines.extend(markdown_table(pd.DataFrame([time_stats])))
+        lines.extend(markdown_table(pd.DataFrame([time_stats]), max_rows=20, decimals=3))
 
     lines.append("## Warnings rollup")
     lines.append("")
@@ -554,7 +533,7 @@ def make_report(
         warn_top = manifest_df[manifest_df["n_warnings"] > 0].sort_values(
             "n_warnings", ascending=False
         )[["track_id", "depth_sign_raw", "n_points_out", "n_warnings"]].head(20)
-        lines.extend(markdown_table(warn_top))
+        lines.extend(markdown_table(warn_top, max_rows=20, decimals=3))
 
     lines.append("## Depth clip rollup (PR-F: depth > 11,500m → NaN)")
     lines.append("")
@@ -568,13 +547,13 @@ def make_report(
         clip_top = manifest_df[manifest_df["n_clipped"] > 0].sort_values(
             "n_clipped", ascending=False
         )[["track_id", "depth_sign_raw", "n_points_out", "n_clipped"]].head(20)
-        lines.extend(markdown_table(clip_top))
+        lines.extend(markdown_table(clip_top, max_rows=20, decimals=3))
 
     if errors:
         lines.append("## Errors (top 20)")
         lines.append("")
         err_df = pd.DataFrame(errors)
-        lines.extend(markdown_table(err_df, max_rows=20))
+        lines.extend(markdown_table(err_df, max_rows=20, decimals=3))
 
     lines.append("## Output paths")
     lines.append("")

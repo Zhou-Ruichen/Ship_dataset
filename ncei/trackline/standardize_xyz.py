@@ -62,7 +62,7 @@ ROOT_DIR = SCRIPT_DIR.parent
 REPO_ROOT = ROOT_DIR.parent  # ship/
 
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
-from _common.script_utils import setup_logging
+from _common.script_utils import markdown_table, setup_logging
 
 from .point_coordinates import normalize_lon, sanitize_lat
 
@@ -385,27 +385,6 @@ def stratified_sample(work: pd.DataFrame, n_per_class: int, seed: int = 42) -> p
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def markdown_table(df: pd.DataFrame, max_rows: int = 20) -> list[str]:
-    if len(df) == 0:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-    for _, row in preview.iterrows():
-        vals = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, float):
-                vals.append(f"{val:.3f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
 def make_report(
     manifest_df: pd.DataFrame,
     errors: list[dict],
@@ -433,7 +412,7 @@ def make_report(
             lines.append("")
             lines.append("## Errors")
             lines.append("")
-            lines.extend(markdown_table(pd.DataFrame(errors), max_rows=20))
+            lines.extend(markdown_table(pd.DataFrame(errors), max_rows=20, decimals=3))
         return "\n".join(lines)
 
     lines.append("## Routing (per instrument_class_pred)")
@@ -441,21 +420,21 @@ def make_report(
     pred_counts = (
         manifest_df.groupby("instrument_class_pred", dropna=False).size().reset_index(name="tracks")
     )
-    lines.extend(markdown_table(pred_counts))
+    lines.extend(markdown_table(pred_counts, max_rows=20, decimals=3))
 
     lines.append("## Source completeness counts")
     lines.append("")
     sc = (
         manifest_df.groupby("source_completeness", dropna=False).size().reset_index(name="tracks")
     )
-    lines.extend(markdown_table(sc))
+    lines.extend(markdown_table(sc, max_rows=20, decimals=3))
 
     lines.append("## Depth-sign-raw counts")
     lines.append("")
     ds_sign = (
         manifest_df.groupby("depth_sign_raw", dropna=False).size().reset_index(name="tracks")
     )
-    lines.extend(markdown_table(ds_sign))
+    lines.extend(markdown_table(ds_sign, max_rows=20, decimals=3))
 
     lines.append("## Field availability")
     lines.append("")
@@ -465,7 +444,7 @@ def make_report(
         "has_gobs": int(manifest_df["has_gobs"].sum()),
         "has_faa": int(manifest_df["has_faa"].sum()),
     }
-    lines.extend(markdown_table(pd.DataFrame([field_row])))
+    lines.extend(markdown_table(pd.DataFrame([field_row]), max_rows=20, decimals=3))
 
     lines.append("## Geometry / depth ranges")
     lines.append("")
@@ -481,21 +460,21 @@ def make_report(
         "depth_min_overall": float(manifest_df["depth_min"].min()),
         "depth_max_overall": float(manifest_df["depth_max"].max()),
     }
-    lines.extend(markdown_table(pd.DataFrame([stats])))
+    lines.extend(markdown_table(pd.DataFrame([stats]), max_rows=20, decimals=3))
 
     lines.append("## Top 5 largest multibeam tracks (by n_points_out)")
     lines.append("")
     mb_top = manifest_df[manifest_df["instrument_class_pred"] == "multibeam"].sort_values(
         "n_points_out", ascending=False
     )[["track_id", "source_completeness", "n_points_out", "bbox_lon_min", "bbox_lon_max", "bbox_lat_min", "bbox_lat_max"]]
-    lines.extend(markdown_table(mb_top, max_rows=5))
+    lines.extend(markdown_table(mb_top, max_rows=5, decimals=3))
 
     lines.append("## Top 5 largest singlebeam tracks (by n_points_out)")
     lines.append("")
     sb_top = manifest_df[manifest_df["instrument_class_pred"] == "singlebeam"].sort_values(
         "n_points_out", ascending=False
     )[["track_id", "source_completeness", "n_points_out", "bbox_lon_min", "bbox_lon_max", "bbox_lat_min", "bbox_lat_max"]]
-    lines.extend(markdown_table(sb_top, max_rows=5))
+    lines.extend(markdown_table(sb_top, max_rows=5, decimals=3))
 
     lines.append("## Warnings rollup")
     lines.append("")
@@ -509,7 +488,7 @@ def make_report(
         warn_top = manifest_df[manifest_df["n_warnings"] > 0].sort_values(
             "n_warnings", ascending=False
         )[["track_id", "instrument_class_pred", "depth_sign_raw", "n_points_out", "n_warnings"]].head(20)
-        lines.extend(markdown_table(warn_top))
+        lines.extend(markdown_table(warn_top, max_rows=20, decimals=3))
 
     # PR-F depth clip rollup (PRD Finding 2026-05-19b): tracks where the
     # universal upper clip (depth > 11,500m → NaN) fired. depth_raw is
@@ -535,13 +514,13 @@ def make_report(
                 "n_clipped",
             ]
         ].head(20)
-        lines.extend(markdown_table(clip_top))
+        lines.extend(markdown_table(clip_top, max_rows=20, decimals=3))
 
     if errors:
         lines.append("## Errors (top 20)")
         lines.append("")
         err_df = pd.DataFrame(errors)
-        lines.extend(markdown_table(err_df, max_rows=20))
+        lines.extend(markdown_table(err_df, max_rows=20, decimals=3))
 
     lines.append("## Output paths")
     lines.append("")

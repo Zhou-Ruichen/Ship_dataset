@@ -39,9 +39,6 @@ Usage:
     # Full run
     python 04a_make_multibeam_file_cells.py --run-label full --cell-size 1min --confirm-full --overwrite
 
-    # Estimate only
-    python 04a_make_multibeam_file_cells.py --run-label full --cell-size 1min --confirm-full --estimate-only
-
     # Specific file
     python 04a_make_multibeam_file_cells.py --run-label sample --cell-size 1min --file-id "MR03-K02_bathymetry_dmo::20030527.dat" --overwrite
 """
@@ -574,47 +571,6 @@ def write_report(
     logger.info(f"Report written to {report_path}")
 
 
-# ---------------------------------------------------------------------------
-# Estimate only
-# ---------------------------------------------------------------------------
-def estimate_only(
-    qc_manifest: pd.DataFrame,
-    file_manifest: pd.DataFrame,
-    output_dir: Path,
-    cell_size: str,
-    logger: logging.Logger,
-):
-    ok = qc_manifest[qc_manifest["status"] == "ok"]
-    total_rows = int(ok["rows_written"].sum())
-    n_files = len(ok)
-
-    # Estimate cells per file based on typical spatial coverage
-    # A typical multibeam file covers ~0.5-5 degree swath
-    # At 1min resolution, that's ~30x30 to 300x300 cells = 900 to 90000 cells
-    # Conservative estimate: ~5000 cells per file
-    est_cells_per_file = 5000
-    est_total_cells = n_files * est_cells_per_file
-    est_bytes_per_cell_row = 300  # ~300 bytes per cell row with all stats
-    est_output_gb = est_total_cells * est_bytes_per_cell_row / 1e9
-
-    logger.info(f"Output dir would be: {output_dir}")
-    logger.info(f"Files: {n_files}")
-    logger.info(f"Total input rows: {total_rows:,}")
-    logger.info(f"Est. cells per file: ~{est_cells_per_file:,}")
-    logger.info(f"Est. total cell rows: ~{est_total_cells:,}")
-    logger.info(f"Est. output size: ~{est_output_gb:.2f} GB")
-
-    print(f"\n{'='*60}")
-    print(f"  ESTIMATE ONLY (no files written)")
-    print(f"  cell_size:           {cell_size}")
-    print(f"  run_label target dir: {output_dir}")
-    print(f"  Input files:         {n_files}")
-    print(f"  Input rows:          {total_rows:,}")
-    print(f"  Est. total cells:    ~{est_total_cells:,}")
-    print(f"  Est. output size:    ~{est_output_gb:.2f} GB")
-    print(f"  Est. bytes/cell_row: ~{est_bytes_per_cell_row}")
-    print(f"{'='*60}\n")
-
 
 # ---------------------------------------------------------------------------
 # Main
@@ -656,10 +612,6 @@ def main(argv: list[str] | None = None):
     parser.add_argument(
         "--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE,
         help=f"Rows per batch when reading parquet (default: {DEFAULT_CHUNK_SIZE}).",
-    )
-    parser.add_argument(
-        "--estimate-only", action="store_true",
-        help="Print estimates and exit. No files written.",
     )
     args = parser.parse_args(argv)
 
@@ -746,16 +698,11 @@ def main(argv: list[str] | None = None):
         f"  run_label:            {run_label}\n"
         f"  output_dir:           {output_dir}\n"
         f"  confirm_full:         {args.confirm_full}\n"
-        f"  estimate_only:        {args.estimate_only}\n"
         f"  backend:              pandas + pyarrow\n"
         f"{'='*60}"
     )
     logger.info(summary)
     print(summary)
-
-    if args.estimate_only:
-        estimate_only(qc_manifest, file_manifest, output_dir, cell_size, logger)
-        return
 
     logger.info(f"Files to process: {len(to_process)}")
 

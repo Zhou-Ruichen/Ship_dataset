@@ -43,7 +43,7 @@ from .quality_inputs import branch_cells_dir, read_parquet_schema
 from .run_labels import suffix_for_run
 
 from _common.file_io import atomic_write_parquet, atomic_write_text
-from _common.script_utils import ensure_columns, setup_logging
+from _common.script_utils import markdown_table, ensure_columns, setup_logging
 
 DERIVED_DIR = ROOT_DIR / "derived"
 DOCS_DIR = ROOT_DIR / "docs"
@@ -702,27 +702,6 @@ def value_counts_table(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
     return df.groupby(cols, dropna=False).size().reset_index(name="n_rows").sort_values(cols)
 
 
-def markdown_table(df: pd.DataFrame, max_rows: int = 60) -> list[str]:
-    if df.empty:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-    for _, row in preview.iterrows():
-        vals: list[str] = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, (float, np.floating)):
-                vals.append(f"{val:.4f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
 def product_summary(label: str, df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame([{"product": label, "n_rows": 0}])
@@ -774,7 +753,7 @@ def make_report(
     lines.append("## 1. Per-product row count summary")
     lines.append("")
     summary = pd.concat([product_summary(label, df) for label, df in products.items()], ignore_index=True)
-    lines.extend(markdown_table(summary))
+    lines.extend(markdown_table(summary, max_rows=60))
 
     lines.append("## 2. Tier distribution + source provider mix")
     lines.append("")
@@ -798,7 +777,7 @@ def make_report(
     sentry_rows = []
     for label, df in products.items():
         sentry_rows.append({"product": label, "n_auv_sentry": int(df["auv_sentry_flag"].sum()) if "auv_sentry_flag" in df else 0})
-    lines.extend(markdown_table(pd.DataFrame(sentry_rows)))
+    lines.extend(markdown_table(pd.DataFrame(sentry_rows), max_rows=60))
 
     lines.append("## 6. Weight-scale comparison")
     lines.append("")

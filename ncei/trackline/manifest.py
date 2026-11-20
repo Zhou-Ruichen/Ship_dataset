@@ -52,7 +52,7 @@ from _common.r2_classifier import (
     R2_HARD_SB_POINTS,
     classify_from_arrays,
 )
-from _common.script_utils import setup_logging
+from _common.script_utils import markdown_table, setup_logging
 
 NC_DIR = ROOT_DIR / "tracklines_nc"
 XYZ_DIR = ROOT_DIR / "tracklines_xyz"
@@ -347,25 +347,6 @@ def process_one(path: Path, source_type: str, nc_ids: set[str], xyz_ids: set[str
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def markdown_table(df: pd.DataFrame, max_rows: int = 20) -> list[str]:
-    if len(df) == 0:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-    for _, row in preview.iterrows():
-        vals = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, float):
-                vals.append(f"{val:.3f}" if np.isfinite(val) else "")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
 def make_report(df: pd.DataFrame, errors: list[dict], run_label: str, elapsed_s: float) -> str:
     lines: list[str] = []
     lines.append("# NCEI Trackline Source Manifest Report")
@@ -384,12 +365,12 @@ def make_report(df: pd.DataFrame, errors: list[dict], run_label: str, elapsed_s:
     lines.append("## Source counts")
     lines.append("")
     counts = df.groupby(["source_type", "source_completeness"], dropna=False).size().reset_index(name="tracks")
-    lines.extend(markdown_table(counts))
+    lines.extend(markdown_table(counts, max_rows=20, decimals=3))
 
     lines.append("## Instrument predictions")
     lines.append("")
     pred = df.groupby(["source_type", "instrument_class_pred"], dropna=False).size().reset_index(name="tracks")
-    lines.extend(markdown_table(pred))
+    lines.extend(markdown_table(pred, max_rows=20, decimals=3))
 
     lines.append("## Field availability")
     lines.append("")
@@ -399,12 +380,12 @@ def make_report(df: pd.DataFrame, errors: list[dict], run_label: str, elapsed_s:
         for col in ["has_time", "has_depth", "has_gobs", "has_faa"]:
             row[col] = int(sub[col].sum())
         field_rows.append(row)
-    lines.extend(markdown_table(pd.DataFrame(field_rows)))
+    lines.extend(markdown_table(pd.DataFrame(field_rows), max_rows=20, decimals=3))
 
     lines.append("## Raw depth sign diagnosis")
     lines.append("")
     sign = df.groupby(["source_type", "depth_sign_raw"], dropna=False).size().reset_index(name="tracks")
-    lines.extend(markdown_table(sign))
+    lines.extend(markdown_table(sign, max_rows=20, decimals=3))
     lines.append("> Note: MGD77+ corrected bathymetry is expected to be positive below sea level; NCEI XYZ documentation says exported XYZ depths may be negative. This report records observed raw signs and does not normalize depths.")
     lines.append("")
 
@@ -414,17 +395,17 @@ def make_report(df: pd.DataFrame, errors: list[dict], run_label: str, elapsed_s:
     lines.append(f"Review rows: {len(review):,}")
     lines.append("")
     review_cols = ["track_id", "source_type", "n_points", "bbox_area_km2", "point_density_km2", "instrument_class_pred", "classification_rule", "review_reason"]
-    lines.extend(markdown_table(review[review_cols], max_rows=30))
+    lines.extend(markdown_table(review[review_cols], max_rows=30, decimals=3))
 
     lines.append("## Largest tracks")
     lines.append("")
     largest_cols = ["track_id", "source_type", "source_completeness", "n_points", "bbox_area_km2", "point_density_km2", "instrument_class_pred", "classification_rule"]
-    lines.extend(markdown_table(df.sort_values("n_points", ascending=False)[largest_cols], max_rows=20))
+    lines.extend(markdown_table(df.sort_values("n_points", ascending=False)[largest_cols], max_rows=20, decimals=3))
 
     if errors:
         lines.append("## Errors")
         lines.append("")
-        lines.extend(markdown_table(pd.DataFrame(errors), max_rows=20))
+        lines.extend(markdown_table(pd.DataFrame(errors), max_rows=20, decimals=3))
 
     return "\n".join(lines)
 

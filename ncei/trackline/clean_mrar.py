@@ -66,7 +66,7 @@ ROOT_DIR = SCRIPT_DIR.parent
 REPO_ROOT = ROOT_DIR.parent  # ship/
 
 from _common.file_io import atomic_write_parquet, atomic_write_text
-from _common.script_utils import setup_logging
+from _common.script_utils import markdown_table, setup_logging
 
 MRAR_DIR = ROOT_DIR / "archive" / "zhoushuai_processed_M"
 DOCS_DIR = ROOT_DIR / "docs"
@@ -420,27 +420,6 @@ def clean_one_quadrant(
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def markdown_table(df: pd.DataFrame, max_rows: int = 20) -> list[str]:
-    if len(df) == 0:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-    for _, row in preview.iterrows():
-        vals = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, float):
-                vals.append(f"{val:.3f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
 def make_report(
     audit_df: pd.DataFrame,
     run_label: str,
@@ -479,7 +458,7 @@ def make_report(
         "rows_bathymetry",
         "rows_nan_depth",
     ]
-    lines.extend(markdown_table(audit_df[cols]))
+    lines.extend(markdown_table(audit_df[cols], max_rows=20, decimals=3))
     lines.append("## Per-quadrant ranges")
     lines.append("")
     cols = [
@@ -491,7 +470,7 @@ def make_report(
         "depth_min_bathy_raw",
         "depth_max_bathy_raw",
     ]
-    lines.extend(markdown_table(audit_df[cols]))
+    lines.extend(markdown_table(audit_df[cols], max_rows=20, decimals=3))
     lines.append("## Output paths")
     lines.append("")
     lines.append(f"- Bathymetry parquet: `{bathy_out_path.relative_to(SCRIPT_DIR.parent.parent)}`")

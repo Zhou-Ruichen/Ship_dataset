@@ -50,10 +50,10 @@ def ensure_columns(df: pd.DataFrame, columns) -> pd.DataFrame:
     return out[list(columns)]
 
 
-def markdown_table(df: pd.DataFrame, max_rows: int = 30) -> list[str]:
+def markdown_table(df: pd.DataFrame, max_rows: int = 30, *, decimals: int = 4) -> list[str]:
     """Render up to ``max_rows`` rows of ``df`` as markdown table lines.
 
-    Floats (python or numpy) are printed with 4 decimals, non-finite
+    Floats (python or numpy) are printed with ``decimals`` decimals, non-finite
     floats and NaN render as empty cells, and an empty/None frame
     renders as a single ``_None_`` line.
     """
@@ -70,7 +70,7 @@ def markdown_table(df: pd.DataFrame, max_rows: int = 30) -> list[str]:
         for col in cols:
             val = row[col]
             if isinstance(val, (float, np.floating)):
-                vals.append(f"{val:.4f}" if np.isfinite(val) else "")
+                vals.append(f"{val:.{decimals}f}" if np.isfinite(val) else "")
             elif pd.isna(val):
                 vals.append("")
             else:

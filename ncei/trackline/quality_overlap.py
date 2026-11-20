@@ -745,7 +745,6 @@ def source_make_report(
     track_summary: pd.DataFrame,
     breakdowns: pd.DataFrame,
     manual_review_summary: pd.DataFrame,
-    residuals: pd.DataFrame,
     paths: dict[str, Path],
     input_counts: dict[str, int],
 ) -> str:
@@ -769,7 +768,7 @@ def source_make_report(
             f"> Scope note ({run_label}): `n_branch_cells_total`, `n_overlap_cells`, and `overlap_share` "
             f"are computed against the full Step 04B branch output (see `cells_1min_manifest.parquet`). "
             f"`n_overlap_track_cell_rows` and the residual-percentile / RMSE columns reflect only the "
-            f"sampled Step 04A file-cell inputs (see §10 for selected file counts per branch)."
+            f"sampled Step 04A file-cell inputs (see §9 for selected file counts per branch)."
         )
         lines.append("")
     headline_cols = [
@@ -823,46 +822,7 @@ def source_make_report(
         )[cols].head(20)
         lines.extend(markdown_table(top, max_rows=20))
 
-    lines.append("## 6. AUV Sentry deep-dive (multibeam_ncei)")
-    lines.append("")
-    mb = residuals[residuals["branch"] == "multibeam_ncei"]
-    high_dup = mb[mb["branch_cell_duplicate_ratio_cell"] > 0.5]
-    lines.append("Cells considered: `multibeam_ncei` residual rows whose branch cell has `duplicate_ratio_cell > 0.5`.")
-    lines.append("")
-    if high_dup.empty:
-        lines.append("No multibeam_ncei overlap residual rows met `duplicate_ratio_cell > 0.5` in this run.")
-        lines.append("")
-    else:
-        sentry = high_dup[high_dup["track_id"].astype(str).str.contains("sentry", case=False, regex=False)]
-        sentry_rows = []
-        for track_id, sub in sentry.groupby("track_id", sort=True):
-            sentry_rows.append(
-                {
-                    "track_id": track_id,
-                    "n_overlap_rows": int(len(sub)),
-                    "n_overlap_cells": int(sub["cell_id"].nunique()),
-                    "residual_p50": safe_quantile(sub["residual_m"], 0.50),
-                    "abs_residual_p95": safe_quantile(sub["abs_residual_m"], 0.95),
-                    "max_abs_residual_m": float(sub["abs_residual_m"].max()),
-                    "rmse": safe_rmse(sub["residual_m"]),
-                }
-            )
-        overall = pd.DataFrame([
-            {
-                "group": "all_high_duplicate_multibeam_ncei_rows",
-                **summarize_residual_distribution(high_dup),
-            },
-            {
-                "group": "sentry_only_high_duplicate_rows",
-                **summarize_residual_distribution(sentry),
-            },
-        ])
-        lines.extend(markdown_table(overall))
-        lines.append("Sentry tracks contributing high-duplicate residual rows:")
-        lines.append("")
-        lines.extend(markdown_table(pd.DataFrame(sentry_rows).sort_values("max_abs_residual_m", ascending=False), max_rows=30))
-
-    lines.append("## 7. Guardrails and cross-links")
+    lines.append("## 6. Guardrails and cross-links")
     lines.append("")
     lines.append("- Step 04A audit/report: `ncei/docs/step04a_file_cells_1min_report.md`.")
     lines.append("- Step 04B report: `ncei/docs/step04b_cells_1min_merge_report.md`.")
@@ -871,7 +831,7 @@ def source_make_report(
     lines.append("- Confirmed by this run: residual rows are branch-matched on both sides of the join; no single-track cells entered residual analysis; spot-check equality of the residual formula passed.")
     lines.append("")
 
-    lines.append("## 8. Output paths")
+    lines.append("## 7. Output paths")
     lines.append("")
     out_rows = [
         {"kind": "per-track-cell residuals", "path": str(paths["residuals_pq"].relative_to(REPO_ROOT))},
@@ -883,7 +843,7 @@ def source_make_report(
     ]
     lines.extend(markdown_table(pd.DataFrame(out_rows), max_rows=20))
 
-    lines.append("## 9. Recommendation")
+    lines.append("## 8. Recommendation")
     lines.append("")
     total_rows = int(branch_summary["n_overlap_track_cell_rows"].sum()) if len(branch_summary) else 0
     if total_rows == 0:
@@ -897,7 +857,7 @@ def source_make_report(
     lines.append(recommendation)
     lines.append("")
 
-    lines.append("## 10. Run inputs")
+    lines.append("## 9. Run inputs")
     lines.append("")
     lines.extend(markdown_table(pd.DataFrame([{"branch": k, "selected_file_cell_parquets": v} for k, v in input_counts.items()])))
     return "\n".join(lines)
@@ -1042,7 +1002,6 @@ def run_source_overlap(args: argparse.Namespace) -> int:
             track_summary=track_summary,
             breakdowns=breakdowns,
             manual_review_summary=manual_review_summary,
-            residuals=residuals,
             paths=paths,
             input_counts=input_counts,
         )

@@ -76,7 +76,7 @@ ROOT_DIR = SCRIPT_DIR.parent  # ncei/
 REPO_ROOT = ROOT_DIR.parent   # ship/
 
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
-from _common.script_utils import setup_logging
+from _common.script_utils import markdown_table, setup_logging
 
 from .point_qc import (
     CHECK_VERSION, FLAG_COLUMNS, attach_flag_columns, compute_flag_arrays, summarize_flags,
@@ -610,30 +610,6 @@ def select_workload(
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def markdown_table(df: pd.DataFrame, max_rows: int = 20) -> list[str]:
-    if df is None or len(df) == 0:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = [
-        "| " + " | ".join(cols) + " |",
-        "| " + " | ".join(["---"] * len(cols)) + " |",
-    ]
-    for _, row in preview.iterrows():
-        vals = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, float):
-                vals.append(f"{val:.3f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
 def make_report(
     entry_df: pd.DataFrame,
     run_label: str,
@@ -662,26 +638,26 @@ def make_report(
     prio = entry_df.groupby("source_priority", dropna=False).size().reset_index(
         name="entries"
     )
-    lines.extend(markdown_table(prio))
+    lines.extend(markdown_table(prio, max_rows=20, decimals=3))
 
     lines.append("### By source_type")
     lines.append("")
     st = entry_df.groupby("source_type", dropna=False).size().reset_index(name="entries")
-    lines.extend(markdown_table(st))
+    lines.extend(markdown_table(st, max_rows=20, decimals=3))
 
     lines.append("### By source_completeness")
     lines.append("")
     sc = entry_df.groupby("source_completeness", dropna=False).size().reset_index(
         name="entries"
     )
-    lines.extend(markdown_table(sc))
+    lines.extend(markdown_table(sc, max_rows=20, decimals=3))
 
     lines.append("### By instrument_class_pred")
     lines.append("")
     icp = entry_df.groupby("instrument_class_pred", dropna=False).size().reset_index(
         name="entries"
     )
-    lines.extend(markdown_table(icp))
+    lines.extend(markdown_table(icp, max_rows=20, decimals=3))
 
     lines.append("### By skip_reason")
     lines.append("")
@@ -691,7 +667,7 @@ def make_report(
         .size()
         .reset_index(name="entries")
     )
-    lines.extend(markdown_table(sr))
+    lines.extend(markdown_table(sr, max_rows=20, decimals=3))
 
     # ------- Section 3: point check rollup --------
     lines.append("## 3. Point check rollup (primary + regional)")
@@ -742,7 +718,7 @@ def make_report(
             }
         ]
     )
-    lines.extend(markdown_table(summary_row))
+    lines.extend(markdown_table(summary_row, max_rows=20, decimals=3))
 
     # ------- Section 4: top tracks with most failed-check points -------
     lines.append("## 4. Top tracks with most failed-check points (per priority bucket)")
@@ -767,7 +743,7 @@ def make_report(
             preview = sub[
                 ["track_id", "source_type", "n_points_in", "n_points_pass", "n_failed"]
             ].head(20)
-            lines.extend(markdown_table(preview))
+            lines.extend(markdown_table(preview, max_rows=20, decimals=3))
 
     # ------- Section 5: depth anomaly flag tracks ---------
     lines.append("## 5. Depth anomaly tracks (depth_anomaly_flag = True)")
@@ -785,7 +761,7 @@ def make_report(
                 "depth_anomaly_flag",
             ]
         ].head(30)
-        lines.extend(markdown_table(preview))
+        lines.extend(markdown_table(preview, max_rows=20, decimals=3))
 
     # ------- Section 6: acceptance checks -----------
     lines.append("## 6. Acceptance checks")
@@ -840,7 +816,7 @@ def make_report(
             "ok": nc_only_skip == EXPECTED_SKIP_COUNT,
         },
     ]
-    lines.extend(markdown_table(pd.DataFrame(ac_rows)))
+    lines.extend(markdown_table(pd.DataFrame(ac_rows), max_rows=20, decimals=3))
 
     # ------- Section 7: path table -----------
     lines.append("## 7. Output paths")
@@ -868,7 +844,7 @@ def make_report(
             "path": str(DERIVED_REG_CHK.relative_to(REPO_ROOT)),
         },
     ]
-    lines.extend(markdown_table(pd.DataFrame(path_rows)))
+    lines.extend(markdown_table(pd.DataFrame(path_rows), max_rows=20, decimals=3))
 
     return "\n".join(lines)
 

@@ -66,7 +66,7 @@ from .quality_overlap import cross_overlap_paths, run_branch_overlap, run_source
 from .run_labels import suffix_for_run
 
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
-from _common.script_utils import setup_logging
+from _common.script_utils import markdown_table, setup_logging
 
 DERIVED_DIR = ROOT_DIR / "derived"
 DOCS_DIR = ROOT_DIR / "docs"
@@ -1099,27 +1099,6 @@ def build_summaries(flags: pd.DataFrame) -> dict[str, pd.DataFrame]:
     }
 
 
-def markdown_table(df: pd.DataFrame, max_rows: int = 40) -> list[str]:
-    if df.empty:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-    for _, row in preview.iterrows():
-        vals: list[str] = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, (float, np.floating)):
-                vals.append(f"{val:.4f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
 def make_report(
     *,
     run_label: str,
@@ -1148,7 +1127,7 @@ def make_report(
     lines.append("## 1. Row counts")
     lines.append("")
     row_counts = flags.groupby("branch").size().reset_index(name="n_rows")
-    lines.extend(markdown_table(row_counts))
+    lines.extend(markdown_table(row_counts, max_rows=40))
 
     lines.append("## 2. Rule match distribution")
     lines.append("")
@@ -1176,7 +1155,7 @@ def make_report(
         if not sub.empty:
             row = sub.iloc[0]
             spot_rows.append({"branch": branch, "cell_id": row["cell_id"], "rule_id": row["matched_rule_id"], "weight": row["validation_weight"]})
-    lines.extend(markdown_table(pd.DataFrame(spot_rows)))
+    lines.extend(markdown_table(pd.DataFrame(spot_rows), max_rows=40))
 
     lines.append("## 7. Output paths")
     lines.append("")

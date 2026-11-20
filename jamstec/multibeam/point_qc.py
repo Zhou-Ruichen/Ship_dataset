@@ -35,9 +35,6 @@ Usage:
 
     # Full run
     python 03_qc_multibeam_points.py --run-label full --confirm-full --overwrite
-
-    # Estimate only
-    python 03_qc_multibeam_points.py --run-label full --confirm-full --estimate-only
 """
 
 import argparse
@@ -447,36 +444,6 @@ def write_qc_report(
     logger.info(f"QC report written to {report_path}")
 
 
-# ---------------------------------------------------------------------------
-# Estimate only
-# ---------------------------------------------------------------------------
-def estimate_only(
-    raw_manifest: pd.DataFrame,
-    output_dir: Path,
-    selected_total_lines: int,
-    logger: logging.Logger,
-):
-    n_files = len(raw_manifest)
-    est_bytes_per_row_in = 33.6  # points_raw benchmark
-    est_bytes_per_row_out = 44.0  # qc adds ~10 bytes of bools + reason string
-    est_in_gb = selected_total_lines * est_bytes_per_row_in / 1e9
-    est_out_gb = selected_total_lines * est_bytes_per_row_out / 1e9
-
-    logger.info(f"Output dir would be: {output_dir}")
-    logger.info(f"Files: {n_files}")
-    logger.info(f"Total rows: {selected_total_lines:,}")
-    logger.info(f"Est. input size: {est_in_gb:.1f} GB")
-    logger.info(f"Est. output size: {est_out_gb:.1f} GB")
-
-    print(f"\n{'='*60}")
-    print(f"  ESTIMATE ONLY (no files written)")
-    print(f"  run_label target dir: {output_dir}")
-    print(f"  Files: {n_files}")
-    print(f"  Total rows: {selected_total_lines:,}")
-    print(f"  Est. input read: {est_in_gb:.1f} GB")
-    print(f"  Est. output write: {est_out_gb:.1f} GB (~{est_bytes_per_row_out} bytes/row)")
-    print(f"{'='*60}\n")
-
 
 # ---------------------------------------------------------------------------
 # Main
@@ -513,10 +480,6 @@ def main(argv: list[str] | None = None):
     parser.add_argument(
         "--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE,
         help=f"Rows per batch when reading parquet (default: {DEFAULT_CHUNK_SIZE}).",
-    )
-    parser.add_argument(
-        "--estimate-only", action="store_true",
-        help="Print estimates and exit. No files written.",
     )
     args = parser.parse_args(argv)
 
@@ -588,15 +551,10 @@ def main(argv: list[str] | None = None):
         f"  run_label:            {run_label}\n"
         f"  output_dir:           {output_dir}\n"
         f"  confirm_full:         {args.confirm_full}\n"
-        f"  estimate_only:        {args.estimate_only}\n"
         f"{'='*60}"
     )
     logger.info(summary)
     print(summary)
-
-    if args.estimate_only:
-        estimate_only(raw_manifest, output_dir, selected_total_lines, logger)
-        return
 
     logger.info(f"Files to process: {len(to_process)}")
 

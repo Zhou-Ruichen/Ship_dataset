@@ -31,9 +31,6 @@ Usage:
 
     # Full run
     python 04b_merge_multibeam_cells.py --run-label full --cell-size 1min --confirm-full --overwrite
-
-    # Estimate only
-    python 04b_merge_multibeam_cells.py --run-label full --cell-size 1min --confirm-full --estimate-only
 """
 
 import argparse
@@ -402,45 +399,6 @@ def write_report(
     logger.info(f"Report written to {report_path}")
 
 
-# ---------------------------------------------------------------------------
-# Estimate only
-# ---------------------------------------------------------------------------
-def estimate_only(
-    manifest_ok: pd.DataFrame,
-    output_dir: Path,
-    cell_size: str,
-    logger: logging.Logger,
-):
-    n_files = len(manifest_ok)
-    total_fc_rows = int(manifest_ok["n_cells"].sum()) if "n_cells" in manifest_ok.columns else 0
-    total_points = int(manifest_ok["n_points_total"].sum()) if "n_points_total" in manifest_ok.columns else 0
-    cell_deg = CELL_SIZES[cell_size]
-
-    # Estimate unique cells: overlap reduces count
-    # Typical overlap factor: 0.3-0.7 of file-cell rows are unique cells
-    est_unique_cells = int(total_fc_rows * 0.5)  # rough estimate
-    est_bytes_per_row = 200  # ~200 bytes per merged cell row
-    est_output_mb = est_unique_cells * est_bytes_per_row / 1e6
-
-    logger.info(f"Output dir would be: {output_dir}")
-    logger.info(f"Input file-cell files: {n_files}")
-    logger.info(f"Input file-cell rows: {total_fc_rows:,}")
-    logger.info(f"Input total points: {total_points:,}")
-    logger.info(f"Est. unique cells: ~{est_unique_cells:,}")
-    logger.info(f"Est. output size: ~{est_output_mb:.1f} MB")
-
-    print(f"\n{'=' * 60}")
-    print(f"  ESTIMATE ONLY (no files written)")
-    print(f"  cell_size:              {cell_size} ({cell_deg:.6f} deg)")
-    print(f"  run_label target dir:   {output_dir}")
-    print(f"  Input file-cell files:  {n_files}")
-    print(f"  Input file-cell rows:   {total_fc_rows:,}")
-    print(f"  Input total points:     {total_points:,}")
-    print(f"  Est. unique cells:      ~{est_unique_cells:,}")
-    print(f"  Est. output size:       ~{est_output_mb:.1f} MB")
-    print(f"  Est. bytes/cell_row:    ~{est_bytes_per_row}")
-    print(f"{'=' * 60}\n")
-
 
 # ---------------------------------------------------------------------------
 # Main
@@ -474,10 +432,6 @@ def main(argv: list[str] | None = None):
     parser.add_argument(
         "--overwrite", action="store_true",
         help="Overwrite existing output files.",
-    )
-    parser.add_argument(
-        "--estimate-only", action="store_true",
-        help="Print estimates and exit. No files written.",
     )
     args = parser.parse_args(argv)
 
@@ -545,16 +499,11 @@ def main(argv: list[str] | None = None):
         f"  output_dir:           {output_dir}\n"
         f"  cells_parquet:        {cells_parquet}\n"
         f"  confirm_full:         {args.confirm_full}\n"
-        f"  estimate_only:        {args.estimate_only}\n"
         f"  backend:              pandas\n"
         f"{'=' * 60}"
     )
     logger.info(summary)
     print(summary)
-
-    if args.estimate_only:
-        estimate_only(to_process, output_dir, cell_size, logger)
-        return
 
     # Check overwrite
     if not args.overwrite and cells_parquet.exists():

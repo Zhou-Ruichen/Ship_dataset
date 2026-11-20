@@ -69,7 +69,7 @@ ROOT_DIR = SCRIPT_DIR.parent  # ncei/
 REPO_ROOT = ROOT_DIR.parent   # ship/
 
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
-from _common.script_utils import setup_logging
+from _common.script_utils import markdown_table, setup_logging
 
 MANIFEST_DIR = ROOT_DIR / "manifests"
 DOCS_DIR = ROOT_DIR / "docs"
@@ -621,30 +621,6 @@ def select_intersect_pairs(
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def markdown_table(df: pd.DataFrame, max_rows: int = 20) -> list[str]:
-    if df is None or len(df) == 0:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = [
-        "| " + " | ".join(cols) + " |",
-        "| " + " | ".join(["---"] * len(cols)) + " |",
-    ]
-    for _, row in preview.iterrows():
-        vals = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, float):
-                vals.append(f"{val:.3f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
 def make_report(
     supp_df: pd.DataFrame,
     divergence_df: pd.DataFrame,
@@ -690,7 +666,7 @@ def make_report(
                 }
             ]
         )
-        lines.extend(markdown_table(a_total))
+        lines.extend(markdown_table(a_total, max_rows=20, decimals=3))
 
         a_by_src = proc.groupby("source_type", dropna=False).agg(
             entries=("track_id", "size"),
@@ -699,14 +675,14 @@ def make_report(
         ).reset_index()
         lines.append("### A1. By source_type")
         lines.append("")
-        lines.extend(markdown_table(a_by_src))
+        lines.extend(markdown_table(a_by_src, max_rows=20, decimals=3))
 
         lines.append("### A2. Top-20 tracks by n_depth_eq_zero")
         lines.append("")
         top_zero = proc.sort_values("n_depth_eq_zero", ascending=False, na_position="last").head(20)
         lines.extend(
             markdown_table(
-                top_zero[["track_id", "source_type", "n_points_in", "n_depth_eq_zero"]]
+                top_zero[["track_id", "source_type", "n_points_in", "n_depth_eq_zero"]], max_rows=20, decimals=3
             )
         )
 
@@ -715,7 +691,7 @@ def make_report(
         top_neg = proc.sort_values("n_depth_negative_finite", ascending=False, na_position="last").head(20)
         lines.extend(
             markdown_table(
-                top_neg[["track_id", "source_type", "n_points_in", "n_depth_negative_finite"]]
+                top_neg[["track_id", "source_type", "n_points_in", "n_depth_negative_finite"]], max_rows=20, decimals=3
             )
         )
     else:
@@ -742,7 +718,7 @@ def make_report(
                 }
             ]
         )
-        lines.extend(markdown_table(b_total))
+        lines.extend(markdown_table(b_total, max_rows=20, decimals=3))
 
         b_by_src = proc.groupby("source_type", dropna=False).agg(
             entries=("track_id", "size"),
@@ -751,14 +727,14 @@ def make_report(
         ).reset_index()
         lines.append("### B1. By source_type")
         lines.append("")
-        lines.extend(markdown_table(b_by_src))
+        lines.extend(markdown_table(b_by_src, max_rows=20, decimals=3))
 
         lines.append("### B2. Top-20 tracks by n_duplicate_points")
         lines.append("")
         top_dup = proc.sort_values("n_duplicate_points", ascending=False, na_position="last").head(20)
         lines.extend(
             markdown_table(
-                top_dup[["track_id", "source_type", "n_points_in", "n_duplicate_points", "n_unique_triples"]]
+                top_dup[["track_id", "source_type", "n_points_in", "n_duplicate_points", "n_unique_triples"]], max_rows=20, decimals=3
             )
         )
     else:
@@ -785,7 +761,7 @@ def make_report(
                 }
             ]
         )
-        lines.extend(markdown_table(c_total))
+        lines.extend(markdown_table(c_total, max_rows=20, decimals=3))
 
         lines.append("### C1. Top-20 tracks by n_depth_jump_candidates")
         lines.append("")
@@ -794,7 +770,7 @@ def make_report(
         ).head(20)
         lines.extend(
             markdown_table(
-                top_jump[["track_id", "source_type", "n_points_in", "n_depth_jump_candidates"]]
+                top_jump[["track_id", "source_type", "n_points_in", "n_depth_jump_candidates"]], max_rows=20, decimals=3
             )
         )
     else:
@@ -817,7 +793,7 @@ def make_report(
                 }
             ]
         )
-        lines.extend(markdown_table(d_total))
+        lines.extend(markdown_table(d_total, max_rows=20, decimals=3))
 
         lines.append("### D1. Top-20 most-divergent pairs (smallest bbox_overlap_jaccard)")
         lines.append("")
@@ -838,7 +814,7 @@ def make_report(
                         "depth_med_ratio",
                         "divergent_flag",
                     ]
-                ]
+                ], max_rows=20, decimals=3
             )
         )
 
@@ -924,7 +900,7 @@ def make_report(
         {"kind": "intersect divergence audit (tsv)",     "path": str(paths["divergence_tsv"].relative_to(REPO_ROOT))},
         {"kind": "this report",                       "path": str(paths["report_md"].relative_to(REPO_ROOT))},
     ]
-    lines.extend(markdown_table(pd.DataFrame(path_rows)))
+    lines.extend(markdown_table(pd.DataFrame(path_rows), max_rows=20, decimals=3))
     return "\n".join(lines)
 
 
