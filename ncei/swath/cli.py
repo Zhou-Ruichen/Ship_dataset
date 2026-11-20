@@ -41,7 +41,7 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--version-interval-margin-seconds", type=float, default=1,
                                  help="Pad same-line version intervals at each endpoint (default: 1 s).")
             command.add_argument("--no-archive-esf", action="store_true")
-            command.add_argument("--max-navigation-speed-kmh", type=float, default=40,
+            command.add_argument("--max-navigation-speed-kmh", type=float, default=100,
                                  help="Reject ending ping above this adjacent-fix speed; 0 disables rejection.")
             command.add_argument("--mbclean-arg", action="append", default=[],
                                  help="Pass a cleaning option with its value, e.g. --mbclean-arg=-B0/200. Repeat to enable mbclean.")

@@ -28,7 +28,7 @@ SPEED_FIELDS = tuple(f"navigation_speed_p{int(q * 100):02d}_kmh" for q in SPEED_
 class QualityOptions:
     select_versions: bool = True
     archive_esf: bool = True
-    max_navigation_speed_kmh: float = 40.0
+    max_navigation_speed_kmh: float = 100.0
     mbclean_args: tuple[str, ...] = ()
     file_cells: bool = True
     version_interval_margin_seconds: float = 1.0

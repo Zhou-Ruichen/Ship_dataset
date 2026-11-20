@@ -161,11 +161,12 @@ Beam longitude is normalized to `[-180, 180)`. The basic checks accept finite
 longitude and latitude, latitude in `[-90, 90]`, and positive depth up to
 11,500 m. Cruise-wide depth sign follows the 10-25 convention: at least 95%
 negative finite depths, including zeros in the denominator, flips the sign;
-otherwise it is unchanged. Numerical source navigation rejects nonfinite,
-out-of-range, and exactly `(0, 0)` coordinates. For consecutive valid fixes
+otherwise it is unchanged. Numerical source navigation rejects nonfinite and
+out-of-range coordinates, exactly `(0, 0)`, and latitude exactly −90°
+(placeholder fixes in MB15 RC2614 and RC2711). For consecutive valid fixes
 with a positive time difference, calculate great-circle distance divided
 by elapsed time. Reject the ending ping for speed above
-`--max-navigation-speed-kmh` (default `40`; `0` disables rejection). This
+`--max-navigation-speed-kmh` (default `100`; `0` disables rejection). Over 30 cruises, 40, 60 and 100 km/h removed the same soundings from cells with leave-one-out residuals above 1 km, while 40–100 km/h segments were mostly short-interval jitter (RR0913 median displacement 1.82 m); see `.trellis/tasks/11-20-swath-standard-qc/param_study.md`. This
 check uses source record order and does not bridge invalid or non-increasing
 navigation. An isolated displaced fix can reject both that fix and the
 return-to-track fix. The file manifest records the number of measured

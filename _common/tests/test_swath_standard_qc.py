@@ -181,6 +181,15 @@ class StandardQualityTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid XTF packet length"):
                 decode.xtf_bathymetry_packets(path)
 
+    def test_south_pole_navigation_is_invalid(self):
+        with TemporaryDirectory() as name:
+            path = Path(name) / "nav"
+            path.write_text("100.000000\t1\t-150\t-90\t3000\t0\n"
+                            "101.000000\t2\t-150\t-60\t3000\t0\n")
+            navigation = read_ping_navigation(path).to_pandas()
+            self.assertEqual(navigation.ping_navigation_reason.tolist(), ["south_pole_navigation", "valid"])
+            self.assertEqual(navigation.valid_ping_navigation.tolist(), [False, True])
+
     def test_invalid_xtf_source_time_preserves_record_order_without_adopting_it(self):
         with TemporaryDirectory() as name:
             path = Path(name) / "nav"

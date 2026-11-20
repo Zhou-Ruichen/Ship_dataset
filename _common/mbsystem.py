@@ -71,6 +71,9 @@ def read_ping_navigation(path: Path, *, include_listing_values: bool = False,
                 reason = "out_of_range"
             elif lon == 0 and lat == 0:
                 reason = "zero_navigation"
+            elif lat == -90:
+                # Placeholder fixes in legacy SeaBeam (MB15) files; no ship reaches the South Pole.
+                reason = "south_pole_navigation"
             else:
                 reason = "valid"
             records.append({
