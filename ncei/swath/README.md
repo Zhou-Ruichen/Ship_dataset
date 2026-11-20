@@ -309,6 +309,11 @@ systematic-bias limit is `sqrt(TVU(median reference depth)² + median(σ_own² +
 over the comparable cells. The evidence tables record the spreads and
 effective limits. The JAMSTEC fixed-threshold action is unchanged.
 
+With `tvu.use_cell_iqr` enabled, set `tvu.cap_own_sigma_at_reference` to
+`true` to use `min(σ_own, σ_ref)` in both limits. If the reference spread is
+unavailable or zero, both spread terms are zero. The evidence table keeps
+the uncapped input spreads and records the effective cell variance.
+
 In files with cell ping times, join overlapping inconsistent
 ping intervals. A gap greater than 120 s, or an unflagged or unsupported
 cell whose first ping falls between intervals, starts another segment.

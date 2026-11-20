@@ -74,6 +74,29 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         np.testing.assert_allclose(missing.loo_limit_m, plain.loo_limit_m)
         np.testing.assert_array_equal(missing.loo_inconsistent, plain.loo_inconsistent)
 
+    def test_capped_cell_iqr_limits_target_spread_and_falls_back_to_tvu(self):
+        cells = pd.DataFrame({
+            "unit": [0, 1, 2, 0, 1, 2, 0, 1, 2], "cruise": [0, 1, 2] * 3,
+            "cell": np.repeat([1, 2, 3], 3), "depth_m": [120.0, 100.0, 100.0] * 3,
+            "iqr_depth_m": np.array([90.0, 2.0, 6.0, 2.0, 2.0, 6.0, 90.0, np.nan, np.nan])
+            * qc_evidence.NORMAL_IQR,
+        })
+        jamstec = pd.DataFrame({"cell": [1, 2, 3], "jamstec_reference_m": 100.0})
+        tvu = self.config["tvu"]
+        capped = {**tvu, "use_cell_iqr": True, "cap_own_sigma_at_reference": True}
+        evidence = qc_evidence.depth_evidence(cells, jamstec, capped, 2, file_cells=False)
+        target = evidence.loc[evidence.unit.eq(0)]
+        depth_tvu = qc_evidence.tvu(100, tvu)
+        np.testing.assert_allclose(target.own_sigma_m, [90, 2, 90])
+        np.testing.assert_allclose(target.loo_reference_sigma_m, [4, 4, 0])
+        np.testing.assert_allclose(target.loo_cell_variance_m2, [32, 20, 0])
+        np.testing.assert_allclose(target.loo_limit_m, 2 * np.sqrt(2 * depth_tvu ** 2 + np.array([32, 20, 0])))
+        np.testing.assert_allclose(target.jamstec_limit_m, tvu["difference_multiplier"] * depth_tvu)
+        loo = qc_evidence.summarize_reference(evidence, "loo", capped)
+        independent = qc_evidence.summarize_reference(evidence, "jamstec", capped)
+        self.assertAlmostEqual(loo.loc[0, "loo_bias_limit_m"], np.sqrt(depth_tvu ** 2 + 20))
+        self.assertAlmostEqual(independent.loc[0, "jamstec_bias_limit_m"], depth_tvu)
+
     def test_exclusion_rounds_recompute_and_stop_when_stable_or_capped(self):
         cells = pd.DataFrame({
             "unit": np.repeat([0, 1, 2, 3], 20), "cruise": np.repeat([0, 1, 2, 3], 20),

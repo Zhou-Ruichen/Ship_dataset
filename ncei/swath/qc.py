@@ -102,6 +102,9 @@ def run(args: argparse.Namespace) -> int:
     use_cell_iqr = config["tvu"].get("use_cell_iqr", False)
     if not isinstance(use_cell_iqr, bool):
         raise ValueError("tvu.use_cell_iqr must be a boolean")
+    cap_own_sigma = config["tvu"].get("cap_own_sigma_at_reference", False)
+    if not isinstance(cap_own_sigma, bool) or (cap_own_sigma and not use_cell_iqr):
+        raise ValueError("tvu.cap_own_sigma_at_reference must be a boolean and requires tvu.use_cell_iqr when true")
     if use_cell_iqr:
         multiplier = config["tvu"]["spread_difference_multiplier"]
         if not math.isfinite(multiplier) or multiplier <= 0:

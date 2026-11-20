@@ -49,6 +49,7 @@ def tvu(depth, config: dict):
 def depth_evidence(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, min_other_groups: int,
                    *, file_cells: bool) -> pd.DataFrame:
     use_cell_iqr = config.get("use_cell_iqr", False)
+    cap_own_sigma = use_cell_iqr and config.get("cap_own_sigma_at_reference", False)
     loo = cross_cruise_residuals(cells, min_other_groups, file_cells=file_cells, include_cell_iqr=use_cell_iqr)
     independent = residuals_to_cell_reference(
         cells[["cell", "depth_m"]].reset_index(names="row"), jamstec,
@@ -65,7 +66,13 @@ def depth_evidence(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, min
         depth = overlap[f"{prefix}_reference_m"]
         if sigma_col not in overlap:
             overlap[sigma_col] = pd.Series(0.0, index=overlap.index).where(depth.notna())
-        variance = overlap.own_sigma_m ** 2 + overlap[sigma_col] ** 2
+        sigma_ref = overlap[sigma_col]
+        if cap_own_sigma:
+            sigma_ref = sigma_ref.fillna(0)
+            sigma_own = np.minimum(overlap.own_sigma_m, sigma_ref)
+            variance = (sigma_own ** 2 + sigma_ref ** 2).where(depth.notna())
+        else:
+            variance = overlap.own_sigma_m ** 2 + sigma_ref ** 2
         overlap[f"{prefix}_cell_variance_m2"] = variance
         depth_tvu = tvu(depth, config)
         overlap[f"{prefix}_limit_m"] = (
