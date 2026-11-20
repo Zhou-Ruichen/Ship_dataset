@@ -198,3 +198,20 @@ Last commit containing the removed or moved files: `1900142`.
 | `jamstec/multibeam/code/06c_rebuild_cells_1min_qcfiltered.py` | `jamstec/multibeam/qcfiltered_cells.py` |
 | `jamstec/multibeam/code/07_prepare_primary_validation_cells_1min.py` | `jamstec/multibeam/validation_cells.py` |
 | `jamstec/multibeam/analysis/06d_compare_original_vs_qcfiltered_cells.py` | `jamstec/multibeam/compare_cells.py` |
+
+## Legacy download scripts (2026-11-20)
+
+The zero-estimate-pool download ended on 2026-11-14; its record is
+`ncei/derived/mb_round2/_runs/zeropool_download_record.md`. Restart or extend
+downloads with `python -m ncei.download run`; `--raw-root` and `--queue-order`
+were ported to `diff`, `fetch` and `run` (equivalence check:
+`.trellis/tasks/archive/2026-11/10-21-repo-reorganization/research/downloader_check.md`).
+Last commit containing the removed files: `841843e`.
+
+| Path (at `841843e`) | Purpose | Products / reports | Last commit |
+|---|---|---|---|
+| `ncei/code/32_mb_round2_completeness.py` | Compare platform-tree listings with files on disk and leftover `.part` files per cruise | `ncei/derived/mb_round2/completeness_manifest.{parquet,tsv}`, `dir_listings/`; method in `ncei/docs/step15_mb_round2_processing.md` | `841843e` |
+| `ncei/code/41_gzip_preflight.py` | `gzip -t` integrity preflight of round-2 swath gzip files | `ncei/derived/mb_round2/gzip_preflight.{parquet,tsv}` | `841843e` |
+| `ncei/code/41_tier_a_gapfill.py` | Platform-tree inventory → diff → download → merge with resume and whole-cruise queue order (Tier A gap fill, Tier B, Tier C, zero-estimate pool) | raw files under `ncei/raw_round2/platforms_tree/` and the data1 tree; `ncei/manifests/round2_download_log.parquet`; download records in `ncei/derived/mb_round2/_runs/` | `841843e` |
+| `ncei/code/download_tier_a_round2.py` | First Tier A platform-tree downloader, superseded by `41_tier_a_gapfill.py` | Tier A raw files; JSONL records in `ncei/output/logs/tierA_resume/` merged into the ledger | `841843e` |
+| `ncei/code/__init__.py`, `ncei/code/README.md` | Package marker and index of the legacy scripts | none | `841843e` |
