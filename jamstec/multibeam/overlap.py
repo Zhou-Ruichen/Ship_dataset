@@ -47,13 +47,15 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
+from _common.overlap_residuals import mad_raw, residuals_to_cell_reference, safe_rmse
 from _common.script_utils import setup_logging
 
 from ._paths import PROJECT_ROOT
+from .read_file_cells import read_file_cells
 from .io import atomic_write_parquet, atomic_write_tsv, write_errors_tsv
+from .overlap_report import write_report
 
 ROOT_DIR = PROJECT_ROOT
 
@@ -113,56 +115,6 @@ def get_output_paths(run_label: str, cell_size: str):
     }
 
 
-def read_file_cells(
-    manifest_ok: pd.DataFrame,
-    logger: logging.Logger,
-) -> tuple[pd.DataFrame, list[dict]]:
-    """Read file-cell parquets listed in manifest_ok.
-
-    Returns (concatenated DataFrame, list of error dicts).
-    """
-    all_dfs = []
-    errors = []
-    total_rows = 0
-
-    for idx, (_, row) in enumerate(manifest_ok.iterrows()):
-        file_id = row["file_id"]
-        fc_path = ROOT_DIR / row["output_path"]
-
-        try:
-            if not fc_path.exists():
-                errors.append({
-                    "file_id": file_id,
-                    "error": f"file not found: {fc_path}",
-                })
-                logger.warning(f"  SKIP (not found): {fc_path}")
-                continue
-
-            df = pd.read_parquet(fc_path)
-            all_dfs.append(df)
-            total_rows += len(df)
-
-            if (idx + 1) % 500 == 0:
-                logger.info(f"  Read {idx + 1}/{len(manifest_ok)} files, {total_rows:,} file-cell rows")
-
-        except Exception as e:
-            errors.append({
-                "file_id": file_id,
-                "error": str(e),
-            })
-            logger.error(f"  ERROR reading {fc_path}: {e}")
-
-    logger.info(f"  Read complete: {len(all_dfs)}/{len(manifest_ok)} files, {total_rows:,} file-cell rows")
-
-    if not all_dfs:
-        return pd.DataFrame(), errors
-
-    fc = pd.concat(all_dfs, ignore_index=True)
-    logger.info(f"  Concatenated DataFrame: {len(fc):,} rows x {len(fc.columns)} columns")
-
-    return fc, errors
-
-
 def compute_residuals(
     fc: pd.DataFrame,
     cells: pd.DataFrame,
@@ -187,10 +139,9 @@ def compute_residuals(
          "n_file_cells", "n_cruises_guess"],
     ].copy()
 
-    merged = fc_overlap.merge(cell_ref, on="cell_id", how="left")
-
-    merged["residual_depth_m"] = (
-        merged["median_depth_m_positive_down"] - merged["median_depth_file_balanced"]
+    merged = residuals_to_cell_reference(
+        fc_overlap, cell_ref, "median_depth_m_positive_down", "median_depth_file_balanced",
+        residual_col="residual_depth_m",
     )
     merged["residual_elev_m"] = (
         merged["median_elev_m"] - merged["median_elev_file_balanced"]
@@ -209,9 +160,9 @@ def _bias_agg_dict():
         "residual_depth_m_median": ("residual_depth_m", lambda x: x.median()),
         "residual_depth_m_mean": ("residual_depth_m", "mean"),
         "residual_depth_m_std": ("residual_depth_m", "std"),
-        "residual_depth_m_mad": ("residual_depth_m", lambda x: (x - x.median()).abs().median()),
+        "residual_depth_m_mad": ("residual_depth_m", mad_raw),
         "residual_depth_m_iqr": ("residual_depth_m", lambda x: x.quantile(0.75) - x.quantile(0.25)),
-        "residual_depth_m_rmse": ("residual_depth_m", lambda x: np.sqrt((x ** 2).mean())),
+        "residual_depth_m_rmse": ("residual_depth_m", lambda values: safe_rmse(values, pandas_reduction=True)),
         "residual_depth_m_p05": ("residual_depth_m", lambda x: x.quantile(0.05)),
         "residual_depth_m_p95": ("residual_depth_m", lambda x: x.quantile(0.95)),
         "abs_residual_depth_m_median": ("residual_depth_m", lambda x: x.abs().median()),
@@ -314,171 +265,6 @@ def flag_suspicious_cells(cell_stats: pd.DataFrame) -> pd.DataFrame:
         )
     ].copy()
     return suspicious
-
-
-def write_report(
-    report_path: Path,
-    residuals: pd.DataFrame,
-    file_bias: pd.DataFrame,
-    cruise_bias: pd.DataFrame,
-    subzip_bias: pd.DataFrame,
-    suspicious_files: pd.DataFrame,
-    suspicious_cruises: pd.DataFrame,
-    suspicious_cells: pd.DataFrame,
-    n_fc_files: int,
-    n_total_fc_rows: int,
-    n_overlap_fc_rows: int,
-    n_overlap_cells: int,
-    n_multi_cruise_cells: int,
-    n_read_errors: int,
-    run_label: str,
-    cell_size: str,
-    elapsed_s: float,
-    logger: logging.Logger,
-):
-    lines = [
-        f"# Overlap Bias Analysis Report — {run_label} ({cell_size})",
-        f"",
-        f"Generated: {datetime.now().isoformat()}",
-        f"",
-        f"## Summary",
-        f"",
-        f"| Metric | Value |",
-        f"|--------|-------|",
-        f"| Cell size | {cell_size} ({CELL_SIZES[cell_size]:.6f} deg) |",
-        f"| Input file-cell files | {n_fc_files} |",
-        f"| Input file-cell rows | {n_total_fc_rows:,} |",
-        f"| Read errors | {n_read_errors} |",
-        f"| Overlap file-cell rows | {n_overlap_fc_rows:,} |",
-        f"| Overlap cells | {n_overlap_cells:,} |",
-        f"| Multi-cruise overlap cells | {n_multi_cruise_cells:,} |",
-        f"| Elapsed | {elapsed_s:.1f}s |",
-        f"| Backend | pandas |",
-        f"",
-    ]
-
-    if len(residuals) > 0:
-        rd = residuals["residual_depth_m"]
-        lines.append(f"## Residual depth statistics (all overlap file-cells)")
-        lines.append(f"")
-        lines.append(f"| Stat | Value |")
-        lines.append(f"|------|-------|")
-        lines.append(f"| count | {len(rd):,} |")
-        lines.append(f"| min | {float(rd.min()):.4f} m |")
-        lines.append(f"| p05 | {float(rd.quantile(0.05)):.4f} m |")
-        lines.append(f"| p25 | {float(rd.quantile(0.25)):.4f} m |")
-        lines.append(f"| median | {float(rd.median()):.4f} m |")
-        lines.append(f"| p75 | {float(rd.quantile(0.75)):.4f} m |")
-        lines.append(f"| p95 | {float(rd.quantile(0.95)):.4f} m |")
-        lines.append(f"| max | {float(rd.max()):.4f} m |")
-        lines.append(f"| mean | {float(rd.mean()):.4f} m |")
-        lines.append(f"| std | {float(rd.std()):.4f} m |")
-        mad = (rd - rd.median()).abs().median()
-        lines.append(f"| MAD | {mad:.4f} m |")
-        lines.append(f"")
-
-        # Check residual_elev ≈ -residual_depth
-        re = residuals["residual_elev_m"]
-        diff = (re + rd).abs()
-        max_diff = float(diff.max())
-        mean_diff = float(diff.mean())
-        lines.append(f"## Residual consistency check")
-        lines.append(f"")
-        lines.append(f"| Check | Result |")
-        lines.append(f"|-------|--------|")
-        lines.append(f"| residual_elev_m + residual_depth_m | should ≈ 0 |")
-        lines.append(f"| max |diff| | {max_diff:.6e} |")
-        lines.append(f"| mean |diff| | {mean_diff:.6e} |")
-        lines.append(f"| Consistent? | {'YES' if max_diff < 1e-6 else 'NO — INVESTIGATE'} |")
-        lines.append(f"")
-
-    if len(file_bias) > 0:
-        lines.append(f"## File bias summary")
-        lines.append(f"")
-        lines.append(f"| Stat | Value |")
-        lines.append(f"|------|-------|")
-        lines.append(f"| Total files with overlap | {len(file_bias):,} |")
-        lines.append(f"| Suspicious files | {len(suspicious_files):,} |")
-        lines.append(f"")
-        if len(file_bias) >= 5:
-            lines.append(f"### Top 10 files by |median residual|")
-            lines.append(f"")
-            top = file_bias.nlargest(10, "abs_residual_depth_m_median")
-            lines.append(f"| file_id | n_overlap | median_res | mad | rmse | p95_abs |")
-            lines.append(f"|---------|-----------|------------|-----|------|---------|")
-            for _, r in top.iterrows():
-                fid = r["file_id"][:50] + "..." if len(str(r["file_id"])) > 50 else r["file_id"]
-                lines.append(
-                    f"| {fid} | {int(r['n_overlap_file_cells'])} | "
-                    f"{r['residual_depth_m_median']:.2f} | "
-                    f"{r['residual_depth_m_mad']:.2f} | "
-                    f"{r['residual_depth_m_rmse']:.2f} | "
-                    f"{r['abs_residual_depth_m_p95']:.2f} |"
-                )
-            lines.append(f"")
-
-    if len(cruise_bias) > 0:
-        lines.append(f"## Cruise bias summary")
-        lines.append(f"")
-        lines.append(f"| Stat | Value |")
-        lines.append(f"|------|-------|")
-        lines.append(f"| Total cruises with overlap | {len(cruise_bias):,} |")
-        lines.append(f"| Suspicious cruises | {len(suspicious_cruises):,} |")
-        lines.append(f"")
-        if len(cruise_bias) >= 5:
-            lines.append(f"### Top 10 cruises by |median residual|")
-            lines.append(f"")
-            top = cruise_bias.nlargest(10, "abs_residual_depth_m_median")
-            lines.append(f"| cruise_id_guess | n_overlap | median_res | mad | rmse | p95_abs |")
-            lines.append(f"|------------------|-----------|------------|-----|------|---------|")
-            for _, r in top.iterrows():
-                cid = str(r["cruise_id_guess"])[:40]
-                lines.append(
-                    f"| {cid} | {int(r['n_overlap_file_cells'])} | "
-                    f"{r['residual_depth_m_median']:.2f} | "
-                    f"{r['residual_depth_m_mad']:.2f} | "
-                    f"{r['residual_depth_m_rmse']:.2f} | "
-                    f"{r['abs_residual_depth_m_p95']:.2f} |"
-                )
-            lines.append(f"")
-
-    if len(subzip_bias) > 0:
-        lines.append(f"## Subzip bias summary")
-        lines.append(f"")
-        lines.append(f"| Stat | Value |")
-        lines.append(f"|------|-------|")
-        lines.append(f"| Total subzips with overlap | {len(subzip_bias):,} |")
-        lines.append(f"")
-
-    lines.append(f"## Suspicious counts")
-    lines.append(f"")
-    lines.append(f"| Category | Count |")
-    lines.append(f"|----------|-------|")
-    lines.append(f"| Suspicious files | {len(suspicious_files):,} |")
-    lines.append(f"| Suspicious cruises | {len(suspicious_cruises):,} |")
-    lines.append(f"| Suspicious cells | {len(suspicious_cells):,} |")
-    lines.append(f"")
-
-    lines.append(f"## Thresholds used (diagnostic only — no data removed)")
-    lines.append(f"")
-    lines.append(f"| Threshold | Value |")
-    lines.append(f"|-----------|-------|")
-    lines.append(f"| min overlap file-cells (file/cruise) | {SUSPICIOUS_FILE_MIN_OVERLAP} |")
-    lines.append(f"| |median residual| (file/cruise) | {SUSPICIOUS_ABS_MEDIAN_THRESH} m |")
-    lines.append(f"| MAD (file/cruise) | {SUSPICIOUS_MAD_THRESH} m |")
-    lines.append(f"| RMSE (file/cruise) | {SUSPICIOUS_RMSE_THRESH} m |")
-    lines.append(f"| |residual| p95 (file/cruise) | {SUSPICIOUS_ABS_P95_THRESH} m |")
-    lines.append(f"| cell residual range | {SUSPICIOUS_CELL_RANGE_THRESH} m |")
-    lines.append(f"| cell residual IQR | {SUSPICIOUS_CELL_IQR_THRESH} m |")
-    lines.append(f"| cell max |residual| | {SUSPICIOUS_CELL_MAX_ABS_THRESH} m |")
-    lines.append(f"")
-
-    content = "\n".join(lines)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = report_path.with_suffix(".md.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, report_path)
-    logger.info(f"Report written to {report_path}")
 
 
 def estimate_only(
@@ -655,7 +441,7 @@ def main(argv: list[str] | None = None):
 
     # Step 1: Read file-cell parquets
     logger.info("Step 1: Reading file-cell parquets...")
-    fc, read_errors = read_file_cells(to_process, logger)
+    fc, _, read_errors = read_file_cells(to_process, ROOT_DIR, logger)
 
     if len(fc) == 0:
         logger.error("No file-cell data read. Aborting.")
@@ -803,6 +589,7 @@ def main(argv: list[str] | None = None):
         cell_size=cell_size,
         elapsed_s=elapsed_s,
         logger=logger,
+        cell_sizes=CELL_SIZES, suspicious_abs_median_thresh=SUSPICIOUS_ABS_MEDIAN_THRESH, suspicious_abs_p95_thresh=SUSPICIOUS_ABS_P95_THRESH, suspicious_cell_iqr_thresh=SUSPICIOUS_CELL_IQR_THRESH, suspicious_cell_max_abs_thresh=SUSPICIOUS_CELL_MAX_ABS_THRESH, suspicious_cell_range_thresh=SUSPICIOUS_CELL_RANGE_THRESH, suspicious_file_min_overlap=SUSPICIOUS_FILE_MIN_OVERLAP, suspicious_mad_thresh=SUSPICIOUS_MAD_THRESH, suspicious_rmse_thresh=SUSPICIOUS_RMSE_THRESH,
     )
 
     # Final summary

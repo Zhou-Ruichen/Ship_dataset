@@ -39,32 +39,28 @@ Usage:
     # Full run
     python 04a_make_multibeam_file_cells.py --run-label full --cell-size 1min --confirm-full --overwrite
 
-    # Estimate only
-    python 04a_make_multibeam_file_cells.py --run-label full --cell-size 1min --confirm-full --estimate-only
-
     # Specific file
     python 04a_make_multibeam_file_cells.py --run-label sample --cell-size 1min --file-id "MR03-K02_bathymetry_dmo::20030527.dat" --overwrite
 """
 
 import argparse
 import logging
-import math
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
 import pyarrow.parquet as pq
 
+from _common.cells import aggregate_points
 from _common.file_io import atomic_write_df, write_errors_tsv
 from _common.script_utils import setup_logging
 
 from ._paths import PROJECT_ROOT
 from .io import file_id_to_parquet_name
+from .file_cells_report import write_report
 
 ROOT_DIR = PROJECT_ROOT
 
@@ -104,99 +100,36 @@ def get_run_paths(run_label: str, cell_size: str):
     )
 
 
-# ---------------------------------------------------------------------------
-# Cell binning
-# ---------------------------------------------------------------------------
-def compute_cell_bins(lon: np.ndarray, lat: np.ndarray, cell_deg: float):
-    lon_bin = np.floor((lon + 180.0) / cell_deg).astype(np.int32)
-    lat_bin = np.floor((lat + 90.0) / cell_deg).astype(np.int32)
-    return lon_bin, lat_bin
-
-
-def cell_id_from_bins(lat_bin: np.ndarray, lon_bin: np.ndarray, cell_size: str) -> np.ndarray:
-    # Vectorized string construction
-    return np.char.add(
-        np.char.add(
-            np.char.add(f"{cell_size}_", lat_bin.astype(str)),
-            "_"
-        ),
-        lon_bin.astype(str),
-    )
-
-
-def lon_center_from_bin(lon_bin: np.ndarray, cell_deg: float) -> np.ndarray:
-    return -180.0 + (lon_bin.astype(np.float64) + 0.5) * cell_deg
-
-
-def lat_center_from_bin(lat_bin: np.ndarray, cell_deg: float) -> np.ndarray:
-    return -90.0 + (lat_bin.astype(np.float64) + 0.5) * cell_deg
-
-
-# ---------------------------------------------------------------------------
-# Aggregate chunk into cell groups
-# ---------------------------------------------------------------------------
-def aggregate_chunk(
-    chunk: pd.DataFrame,
-    cell_deg: float,
-    cell_size: str,
-) -> pd.DataFrame:
-    """Aggregate a chunk of qc-passed points into cell-level stats.
-
-    Returns DataFrame with one row per (file_id, cell_id).
-    """
-    # Filter to qc_pass_basic only
-    mask = chunk["qc_pass_basic"] == True  # noqa: E712
-    df = chunk.loc[mask].copy()
-
-    if len(df) == 0:
+def aggregate_chunk(chunk: pd.DataFrame, cell_deg: float, cell_size: str) -> pd.DataFrame:
+    """Aggregate basic-QC soundings into one row per cell of a file chunk."""
+    selected = chunk.loc[chunk["qc_pass_basic"].eq(True)].copy()
+    if selected.empty:
         return pd.DataFrame()
 
-    lon = df["lon"].values
-    lat = df["lat"].values
-    depth = df["depth_m_positive_down"].values
-    elev = df["elev_m"].values
-
-    lon_bin, lat_bin = compute_cell_bins(lon, lat, cell_deg)
-    df["lon_bin"] = lon_bin
-    df["lat_bin"] = lat_bin
-    df["cell_id"] = cell_id_from_bins(lat_bin, lon_bin, cell_size)
-    df["lon_center"] = lon_center_from_bin(lon_bin, cell_deg)
-    df["lat_center"] = lat_center_from_bin(lat_bin, cell_deg)
-
-    # Count non-null date_raw, time_raw, sonar_idx
-    df["has_date"] = df["date_raw"].notna().astype(np.int32)
-    df["has_time"] = df["time_raw"].notna().astype(np.int32)
-    df["has_sonar"] = df["sonar_idx"].notna().astype(np.int32)
-
-    # Group by cell
-    grouped = df.groupby(["cell_id", "lon_bin", "lat_bin", "lon_center", "lat_center"])
-
-    agg = grouped.agg(
-        n_points=("depth_m_positive_down", "size"),
-        median_depth_m_positive_down=("depth_m_positive_down", "median"),
-        mean_depth_m_positive_down=("depth_m_positive_down", "mean"),
-        std_depth_m=("depth_m_positive_down", "std"),
-        min_depth_m=("depth_m_positive_down", "min"),
-        max_depth_m=("depth_m_positive_down", "max"),
-        q25_depth_m=("depth_m_positive_down", lambda x: x.quantile(0.25)),
-        q75_depth_m=("depth_m_positive_down", lambda x: x.quantile(0.75)),
-        mean_elev_m=("elev_m", "mean"),
-        n_date_nonnull=("has_date", "sum"),
-        n_time_nonnull=("has_time", "sum"),
-        n_sonar_idx_nonnull=("has_sonar", "sum"),
+    selected["has_date"] = selected["date_raw"].notna().astype(np.int32)
+    selected["has_time"] = selected["time_raw"].notna().astype(np.int32)
+    selected["has_sonar"] = selected["sonar_idx"].notna().astype(np.int32)
+    agg = aggregate_points(
+        selected,
+        cell_deg=cell_deg,
+        cell_size=cell_size,
+        multiply_bins=False,
+        bin_dtype=np.int32,
+        median_col="median_depth_m_positive_down",
+        mean_col="mean_depth_m_positive_down",
+        count_col="n_points",
+        std_fill=0.0,
+        duplicate_cols=None,
+        keep_quantiles=True,
+        extra_aggs={
+            "mean_elev_m": ("elev_m", "mean"),
+            "n_date_nonnull": ("has_date", "sum"),
+            "n_time_nonnull": ("has_time", "sum"),
+            "n_sonar_idx_nonnull": ("has_sonar", "sum"),
+        },
     )
-
-    # Reset index to get cell_id, lon_bin, lat_bin, lon_center, lat_center as columns
-    agg = agg.reset_index()
-
-    # Derive remaining columns
-    agg["median_elev_m"] = -agg["median_depth_m_positive_down"]
-    agg["iqr_depth_m"] = agg["q75_depth_m"] - agg["q25_depth_m"]
+    agg.insert(agg.columns.get_loc("iqr_depth_m"), "median_elev_m", -agg["median_depth_m_positive_down"])
     agg["cell_size"] = cell_size
-
-    # Fill NaN std (single-point cells)
-    agg["std_depth_m"] = agg["std_depth_m"].fillna(0.0)
-
     return agg
 
 
@@ -498,122 +431,6 @@ def _combine_chunk_cells(
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def write_report(
-    report_path: Path,
-    manifest_df: pd.DataFrame,
-    run_label: str,
-    cell_size: str,
-    elapsed_s: float,
-    logger: logging.Logger,
-):
-    n_ok = int((manifest_df["status"] == "ok").sum())
-    n_skip = int((manifest_df["status"] == "skipped_exists").sum())
-    n_err = int((manifest_df["status"] == "error").sum())
-
-    ok = manifest_df[manifest_df["status"] == "ok"]
-    total_rows_read = int(ok["rows_read"].sum()) if len(ok) > 0 else 0
-    total_rows_used = int(ok["rows_used"].sum()) if len(ok) > 0 else 0
-    total_cells = int(ok["n_cells"].sum()) if len(ok) > 0 else 0
-    total_points = int(ok["n_points_total"].sum()) if len(ok) > 0 else 0
-
-    cell_deg = CELL_SIZES[cell_size]
-
-    lines = [
-        f"# File Cells Report — {run_label} ({cell_size})",
-        f"",
-        f"Generated: {datetime.now().isoformat()}",
-        f"",
-        f"## Summary",
-        f"",
-        f"| Metric | Value |",
-        f"|--------|-------|",
-        f"| Cell size | {cell_size} ({cell_deg:.6f} deg) |",
-        f"| Files processed | {n_ok} ok, {n_skip} skipped, {n_err} errors |",
-        f"| Total rows read | {total_rows_read:,} |",
-        f"| Total qc_pass rows used | {total_rows_used:,} |",
-        f"| Total file-cell rows | {total_cells:,} |",
-        f"| Total points in cells | {total_points:,} |",
-        f"| Elapsed | {elapsed_s:.1f}s |",
-        f"",
-    ]
-
-    if len(ok) > 0:
-        lines.append(f"## Per-file cell count distribution")
-        lines.append(f"")
-        lines.append(f"| Stat | Value |")
-        lines.append(f"|------|-------|")
-        lines.append(f"| Min cells per file | {int(ok['n_cells'].min()):,} |")
-        lines.append(f"| Max cells per file | {int(ok['n_cells'].max()):,} |")
-        lines.append(f"| Mean cells per file | {ok['n_cells'].mean():.1f} |")
-        lines.append(f"| Median cells per file | {ok['n_cells'].median():.1f} |")
-        lines.append(f"")
-
-        lines.append(f"## n_points per cell distribution (across all files)")
-        lines.append(f"")
-        all_npts_min = int(ok["n_points_min"].min())
-        all_npts_max = int(ok["n_points_max"].max())
-        all_npts_mean = float(ok["n_points_mean"].mean())
-        lines.append(f"| Stat | Value |")
-        lines.append(f"|------|-------|")
-        lines.append(f"| Min n_points (per cell) | {all_npts_min:,} |")
-        lines.append(f"| Max n_points (per cell) | {all_npts_max:,} |")
-        lines.append(f"| Mean n_points (per cell, avg of file means) | {all_npts_mean:.1f} |")
-        lines.append(f"")
-
-        lines.append(f"## Depth statistics range")
-        lines.append(f"")
-        lines.append(f"| Stat | Value |")
-        lines.append(f"|------|-------|")
-        lines.append(f"| median_depth min | {float(ok['median_depth_min'].min()):.1f} m |")
-        lines.append(f"| median_depth max | {float(ok['median_depth_max'].max()):.1f} m |")
-        lines.append(f"")
-
-    content = "\n".join(lines)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(content, encoding="utf-8")
-    logger.info(f"Report written to {report_path}")
-
-
-# ---------------------------------------------------------------------------
-# Estimate only
-# ---------------------------------------------------------------------------
-def estimate_only(
-    qc_manifest: pd.DataFrame,
-    file_manifest: pd.DataFrame,
-    output_dir: Path,
-    cell_size: str,
-    logger: logging.Logger,
-):
-    ok = qc_manifest[qc_manifest["status"] == "ok"]
-    total_rows = int(ok["rows_written"].sum())
-    n_files = len(ok)
-
-    # Estimate cells per file based on typical spatial coverage
-    # A typical multibeam file covers ~0.5-5 degree swath
-    # At 1min resolution, that's ~30x30 to 300x300 cells = 900 to 90000 cells
-    # Conservative estimate: ~5000 cells per file
-    est_cells_per_file = 5000
-    est_total_cells = n_files * est_cells_per_file
-    est_bytes_per_cell_row = 300  # ~300 bytes per cell row with all stats
-    est_output_gb = est_total_cells * est_bytes_per_cell_row / 1e9
-
-    logger.info(f"Output dir would be: {output_dir}")
-    logger.info(f"Files: {n_files}")
-    logger.info(f"Total input rows: {total_rows:,}")
-    logger.info(f"Est. cells per file: ~{est_cells_per_file:,}")
-    logger.info(f"Est. total cell rows: ~{est_total_cells:,}")
-    logger.info(f"Est. output size: ~{est_output_gb:.2f} GB")
-
-    print(f"\n{'='*60}")
-    print(f"  ESTIMATE ONLY (no files written)")
-    print(f"  cell_size:           {cell_size}")
-    print(f"  run_label target dir: {output_dir}")
-    print(f"  Input files:         {n_files}")
-    print(f"  Input rows:          {total_rows:,}")
-    print(f"  Est. total cells:    ~{est_total_cells:,}")
-    print(f"  Est. output size:    ~{est_output_gb:.2f} GB")
-    print(f"  Est. bytes/cell_row: ~{est_bytes_per_cell_row}")
-    print(f"{'='*60}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -656,10 +473,6 @@ def main(argv: list[str] | None = None):
     parser.add_argument(
         "--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE,
         help=f"Rows per batch when reading parquet (default: {DEFAULT_CHUNK_SIZE}).",
-    )
-    parser.add_argument(
-        "--estimate-only", action="store_true",
-        help="Print estimates and exit. No files written.",
     )
     args = parser.parse_args(argv)
 
@@ -746,16 +559,11 @@ def main(argv: list[str] | None = None):
         f"  run_label:            {run_label}\n"
         f"  output_dir:           {output_dir}\n"
         f"  confirm_full:         {args.confirm_full}\n"
-        f"  estimate_only:        {args.estimate_only}\n"
         f"  backend:              pandas + pyarrow\n"
         f"{'='*60}"
     )
     logger.info(summary)
     print(summary)
-
-    if args.estimate_only:
-        estimate_only(qc_manifest, file_manifest, output_dir, cell_size, logger)
-        return
 
     logger.info(f"Files to process: {len(to_process)}")
 
@@ -803,7 +611,7 @@ def main(argv: list[str] | None = None):
     write_errors_tsv(errors, errors_tsv, logger)
 
     # Write report
-    write_report(report_path, manifest_df, run_label, cell_size, elapsed_s, logger)
+    write_report(report_path, manifest_df, run_label, cell_size, elapsed_s, logger, cell_sizes=CELL_SIZES)
 
     # Summary
     ok_entries = [e for e in manifest_entries if e["status"] == "ok"]

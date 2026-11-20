@@ -23,7 +23,6 @@ Run from repo root:
 
 import argparse
 import logging
-import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -35,6 +34,7 @@ import pandas as pd
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
 
 from ._paths import PROJECT_ROOT
+from .merge_statistics import merge_file_cells
 
 PROJECT = PROJECT_ROOT
 
@@ -66,96 +66,11 @@ ERROR_PATH = PROJECT / "output" / "logs" / "06c_rebuild_cells_errors.tsv"
 # ---------------------------------------------------------------------------
 
 def merge_cells(fc: pd.DataFrame) -> pd.DataFrame:
-    """Merge file-cells into global cells. Each output row = one unique cell_id."""
-    if len(fc) == 0:
-        return pd.DataFrame()
-
-    fc["_weighted_depth"] = fc["mean_depth_m_positive_down"].values * fc["n_points"].values
-    is_3col = (fc["data_layout"] == "lon_lat_depth_3col").astype(np.int32)
-    is_6col = (fc["data_layout"] == "lon_lat_depth_time_sonar_6col").astype(np.int32)
-
-    agg = fc.groupby("cell_id").agg(
-        lon_bin=("lon_bin", "first"),
-        lat_bin=("lat_bin", "first"),
-        lon_center=("lon_center", "first"),
-        lat_center=("lat_center", "first"),
-        n_points_total=("n_points", "sum"),
-        n_files=("file_id", "nunique"),
-        n_cruises_guess=("cruise_id_guess", "nunique"),
-        n_subzips=("subzip_id", "nunique"),
-        _sum_weighted_depth=("_weighted_depth", "sum"),
-        _median_depth=("median_depth_m_positive_down", "median"),
-        _mean_depth=("median_depth_m_positive_down", "mean"),
-        _std_depth=("median_depth_m_positive_down", "std"),
-        _min_depth_file_cell=("min_depth_m", "min"),
-        _max_depth_file_cell=("max_depth_m", "max"),
-    )
-
-    agg["n_file_cells"] = fc.groupby("cell_id").size()
-
-    q25 = fc.groupby("cell_id")["median_depth_m_positive_down"].quantile(0.25)
-    q75 = fc.groupby("cell_id")["median_depth_m_positive_down"].quantile(0.75)
-    agg["_q25_depth"] = q25
-    agg["_q75_depth"] = q75
-
-    agg["n_3col_file_cells"] = is_3col.groupby(fc["cell_id"]).sum().astype(np.int32)
-    agg["n_6col_file_cells"] = is_6col.groupby(fc["cell_id"]).sum().astype(np.int32)
-
-    dominant_idx = fc.groupby("cell_id")["n_points"].idxmax()
-    dominant = fc.loc[dominant_idx, ["cell_id", "file_id", "cruise_id_guess",
-                                     "track_kind", "data_layout"]].copy()
-    dominant.columns = ["cell_id", "dominant_file_id", "dominant_cruise_id_guess",
-                        "dominant_track_kind", "dominant_data_layout"]
-
-    result = agg.reset_index().merge(dominant, on="cell_id", how="left")
-
-    result["cell_size"] = "1min"
-    result["median_depth_file_balanced"] = result["_median_depth"]
-    result["median_elev_file_balanced"] = -result["median_depth_file_balanced"]
-    result["mean_depth_file_balanced"] = result["_mean_depth"]
-    result["mean_elev_file_balanced"] = -result["mean_depth_file_balanced"]
-
-    result["weighted_mean_depth_point_weighted"] = (
-        result["_sum_weighted_depth"] / result["n_points_total"]
-    )
-    result["weighted_mean_elev_point_weighted"] = -result["weighted_mean_depth_point_weighted"]
-
-    result["std_depth_between_file_cells"] = result["_std_depth"].fillna(0.0)
-    result["q25_depth_between_file_cells"] = result["_q25_depth"]
-    result["q75_depth_between_file_cells"] = result["_q75_depth"]
-    result["iqr_depth_between_file_cells"] = result["_q75_depth"] - result["_q25_depth"]
-
-    result["min_depth_file_cell"] = result["_min_depth_file_cell"]
-    result["max_depth_file_cell"] = result["_max_depth_file_cell"]
-    result["range_depth_file_cell"] = result["_max_depth_file_cell"] - result["_min_depth_file_cell"]
-
-    result["source_dataset"] = "NCEI_multibeam"
-
-    # New qcfiltered fields
-    result["qcfiltered"] = True
-    result["quality_filter_version"] = "v1_extreme_bias_exclusion"
-
-    # n_excluded_file_cells_in_original and related fields will be filled after
-    # comparing with original cells (done in main flow)
-
-    output_cols = [
-        "cell_id", "cell_size", "lon_bin", "lat_bin", "lon_center", "lat_center",
-        "median_depth_file_balanced", "median_elev_file_balanced",
-        "mean_depth_file_balanced", "mean_elev_file_balanced",
-        "weighted_mean_depth_point_weighted", "weighted_mean_elev_point_weighted",
-        "std_depth_between_file_cells",
-        "q25_depth_between_file_cells", "q75_depth_between_file_cells",
-        "iqr_depth_between_file_cells",
-        "min_depth_file_cell", "max_depth_file_cell", "range_depth_file_cell",
-        "n_points_total", "n_file_cells", "n_files", "n_cruises_guess", "n_subzips",
-        "n_3col_file_cells", "n_6col_file_cells",
-        "dominant_file_id", "dominant_cruise_id_guess",
-        "dominant_track_kind", "dominant_data_layout",
-        "source_dataset",
-        "qcfiltered", "quality_filter_version",
-    ]
-    result = result[output_cols]
-    return result
+    """Build file-balanced cells from file cells that passed file quality review."""
+    result = merge_file_cells(fc, "1min")
+    if result.empty:
+        return result
+    return result.assign(qcfiltered=True, quality_filter_version="v1_extreme_bias_exclusion")
 
 
 # ---------------------------------------------------------------------------

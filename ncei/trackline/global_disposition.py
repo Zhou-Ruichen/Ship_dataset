@@ -8,22 +8,20 @@ read-only. This stage does not read GEBCO or downstream evaluation data.
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+from _common.file_disposition import DispositionRule, apply_rules
 from _common.file_io import atomic_write_parquet, atomic_write_text
+from _common.io_manifest import sha256_file, write_product_manifest
 from _common.singlebeam_bias import nmad
 NCEI_ROOT = REPO_ROOT / "ncei"
 MANIFEST_PATH = NCEI_ROOT / "manifests/trackline_source_manifest.parquet"
@@ -56,7 +54,6 @@ TILES = (
 CONTROL_COLUMNS = ["cell_id", "lon_center", "lat_center", "control_depth_m", "control_source"]
 
 
-from . import crossover as SCRIPT24
 from . import disposition as SCRIPT28
 from . import track_bias as SCRIPT23
 
@@ -64,14 +61,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m ncei.trackline global-disposition", description=__doc__)
     parser.add_argument("--overwrite", action="store_true", help="replace only round-2 outputs")
     return parser.parse_args(argv)
-
-
-def manifest_sha256() -> str:
-    digest = hashlib.sha256()
-    with MANIFEST_PATH.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def load_track_universe() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -198,42 +187,19 @@ def build_quality() -> tuple[pd.DataFrame, pd.DataFrame]:
     quality["hard_qc_zero_cells"] = quality["n_cells"].eq(0)
     quality["hard_qc_carried_from_six_region"] = quality["track_id"].isin(carried_hard_qc)
 
-    dispositions, reasons = [], []
-    for row in quality.itertuples(index=False):
-        hard_reason = None
-        if row.hard_qc_backward_time:
-            hard_reason = "backward_time_steps"
-        elif row.hard_qc_zero_cells:
-            hard_reason = "zero_valid_depth_cells"
-        elif row.hard_qc_carried_from_six_region:
-            hard_reason = "six_region_hard_qc_reject_retained"
-        if hard_reason:
-            dispositions.append("reject")
-            reasons.append(hard_reason)
-            continue
-        candidate = float(row.bias_m) if pd.notna(row.bias_m) else np.nan
-        signed = float(row.crossover_median_signed_diff_m) if pd.notna(row.crossover_median_signed_diff_m) else np.nan
-        if SCRIPT28.elt18_pattern(bool(row.applied), str(row.gate_reason), candidate, int(row.n_crossovers), signed):
-            dispositions.append("flag_large_unapplied_bias")
-            reasons.append("large_refused_bias_crossover_consistent")
-            continue
-        post = float(row.crossover_post_median_abs_diff_m) if pd.notna(row.crossover_post_median_abs_diff_m) else np.nan
-        raw = float(row.crossover_raw_median_abs_diff_m) if pd.notna(row.crossover_raw_median_abs_diff_m) else np.nan
-        ratio = float(row.crossover_post_threshold_ratio_median) if pd.notna(row.crossover_post_threshold_ratio_median) else np.nan
-        if row.n_crossovers >= NMIN_CROSSOVERS and np.isfinite(ratio) and ratio > 1.0:
-            dispositions.append("reject")
-            reasons.append("post_correction_misfit_above_3x_global_tile_nmad")
-        elif row.applied and np.isfinite(post) and np.isfinite(raw) and post > raw:
-            dispositions.append("revert_to_raw")
-            reasons.append("applied_but_post_worse_than_raw")
-        elif row.applied:
-            dispositions.append("correct")
-            reasons.append("applied_improves_or_stays_low")
-        else:
-            dispositions.append("keep_raw")
-            reasons.append("no_application_or_insufficient_evidence")
-    quality["disposition"] = dispositions
-    quality["reason"] = reasons
+    rules = (
+        *SCRIPT28.HARD_QC_RULES,
+        DispositionRule("reject", lambda row: row.hard_qc_carried_from_six_region, "six_region_hard_qc_reject_retained"),
+        *SCRIPT28.crossover_disposition_rules(
+            "applied", "gate_reason", "bias_m",
+            lambda row: row.n_crossovers >= NMIN_CROSSOVERS
+            and np.isfinite(row.crossover_post_threshold_ratio_median)
+            and row.crossover_post_threshold_ratio_median > 1.0,
+            "post_correction_misfit_above_3x_global_tile_nmad",
+        ),
+    )
+    actions = apply_rules(quality, rules, SCRIPT28.DEFAULT_DISPOSITION)
+    quality[["disposition", "reason"]] = actions
     for track_id, disposition in VALIDATED_NAMED_DISPOSITIONS.items():
         selected = quality["track_id"].eq(track_id)
         if int(selected.sum()) != 1:
@@ -396,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "name": "global_singlebeam_final_r2", "round": "r2", "created_at": created_at,
         "created_by": f"{sys.executable} -m ncei.trackline global-disposition --overwrite",
-        "input_manifest": str(MANIFEST_PATH), "input_manifest_sha256": manifest_sha256(),
+        "input_manifest": str(MANIFEST_PATH), "input_manifest_sha256": sha256_file(MANIFEST_PATH),
         "source_paths": [str(BIAS_PATH), str(CROSSOVER_ROOT), str(ADJUSTED_ROOT), str(REGIONAL_QUALITY_ROOT)],
         "output_paths": [str(QUALITY_PATH), str(FINAL_ROOT), str(CONTROL_ROOT / "controls_mb_sb_final_<tile>.parquet"), str(REPORT_PATH)],
         "counts": {"quality_tracks": len(quality), "final_files": n_files, "final_rows": n_rows, "reverted_rows": n_reverted, "dispositions": quality["disposition"].value_counts().to_dict()},
@@ -404,6 +370,6 @@ def main(argv: list[str] | None = None) -> int:
         "depth_unit": "m, positive down", "randomness": "none", "gebco": "not used", "regional_mrar": "excluded",
     }
     write_report(quality, comparison, controls, manifest)
-    atomic_write_text(json.dumps(manifest, indent=2) + "\n", PRODUCT_MANIFEST_PATH)
+    write_product_manifest(PRODUCT_MANIFEST_PATH, manifest)
     print(f"Wrote {len(quality)} quality rows, {n_files} final files / {n_rows} cells; named validation passed.")
     return 0

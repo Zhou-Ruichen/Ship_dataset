@@ -1,88 +1,39 @@
 #!/usr/bin/env python3
-"""
-07_aggregate_file_cells_1min.py
+"""Build one-minute file cells for the NCEI singlebeam, multibeam and MRAR branches.
 
-Step 04A — Per-file 1-arcmin cell aggregation for the NCEI branches
-(singlebeam, multibeam_ncei, regional_mrar).
+Read the supplementary manifest and aggregate valid soundings from the
+corresponding checked point tables. Write one product per track or MRAR
+quadrant. ``merge-cells`` combines the file-cell medians across sources.
 
-For each primary or regional bathymetry entry (driven by the Step 03B
-supplementary manifest, never by filesystem globbing), read the
-corresponding `points_checked/*.parquet`, filter on
-`point_check_pass_basic`, bin lon/lat into 1-arcmin cells
-(`cell_size = 1/60°`), and aggregate per-(track, cell) statistics.
-
-This step does NOT merge across tracks. Cross-track merge is Step 04B
-and is explicitly out of scope here. No A/B/C tiers are defined. No
-combined sb+mb+mrar table is produced.
-
-Inputs (read-only):
-  - ncei/manifests/bathymetry_entry_manifest_supplementary.parquet (Step 03B; 7,403 x 26)
-  - ncei/manifests/intersect_divergence_audit.parquet              (Step 03B; 1,850 rows)
-  - ncei/derived/singlebeam/points_checked/<id>__{nc,xyz}.parquet  (primary sb)
-  - ncei/derived/multibeam/points_checked/<id>__xyz.parquet        (primary mb)
-  - ncei/derived/regional_mrar/points_checked/bathymetry_points.parquet (M.rar)
-
-Branch derivation (NOT a column in the supplementary manifest):
-  - `singlebeam`      : use_for_primary_bathymetry & instrument_class_pred == 'singlebeam'  → 5,365
-  - `multibeam_ncei`  : use_for_primary_bathymetry & instrument_class_pred == 'multibeam'   → 17
-  - `regional_mrar`   : source_priority == 'regional'                                       → 3
-
-Outputs (full mode):
-  - ncei/derived/singlebeam/file_cells_1min/<track_id>__<source>.parquet  (5,365 files)
-  - ncei/derived/multibeam/file_cells_1min/<track_id>__xyz.parquet        (17 files)
-  - ncei/derived/regional_mrar/file_cells_1min/<track_id>.parquet         (3 files)
-  - ncei/manifests/file_cells_1min_manifest.parquet
-  - ncei/manifests/file_cells_1min_manifest.tsv
-  - ncei/docs/step04a_file_cells_1min_report.md
-  - ncei/output/logs/07_aggregate_file_cells_1min.log
-  - ncei/output/logs/07_aggregate_file_cells_1min_errors.tsv
-
-Outputs (sample/test100): manifest/report/log/errors suffixed with
-`_<run-label>`; per-(track, cell) parquets always use canonical filenames
-so re-runs simply overwrite under --overwrite.
-
-Cell-id convention (per `.trellis/spec/backend/data-contracts.md` +
-`pipeline-design-decisions.md` §4 + JAMSTEC `04a_make_multibeam_file_cells.py`):
-  lon_bin = floor((lon + 180) * 60)   # range [0, 21600]
-  lat_bin = floor((lat + 90)  * 60)   # range [0, 10800]
-  cell_id = f"1min_{lat_bin}_{lon_bin}"
-  lon_center = -180 + (lon_bin + 0.5) / 60
-  lat_center =  -90 + (lat_bin + 0.5) / 60
-The `cell_id` string format is load-bearing: Step 04B + downstream
-JAMSTEC validation cells join by `cell_id` exact-match (per
-`data-contracts.md` "Cell-id formula MUST match exactly").
-
-Usage:
-    python -m ncei.trackline file-cells --help
-    python -m ncei.trackline file-cells --run-label sample
-    python -m ncei.trackline file-cells --run-label test100 --limit-files 100
-    python -m ncei.trackline file-cells --run-label full --confirm-full --overwrite
-
-Always run from repo root (`/mnt/data2/00-Data/ship`) per the project's
-"run from repo root" convention.
+Run from the repository root with ``python -m ncei.trackline file-cells``.
 """
 
 from __future__ import annotations
 
-import argparse
 import logging
-import os
-from datetime import datetime, timezone
+
+import argparse
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
 ROOT_DIR = SCRIPT_DIR.parent          # ncei/
 REPO_ROOT = ROOT_DIR.parent           # ship/
 
+from _common.cells import aggregate_points as aggregate_points
+from _common.cells import encode_cell_key as _encode_cell_key
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
-from _common.script_utils import markdown_table, setup_logging
+from _common.script_utils import setup_logging
 
 from .quality_inputs import repo_path
+from .file_cells_report import make_report
+from .track_cells import AGGREGATION_VERSION, SELECTION_POLICIES, aggregate_mrar, aggregate_track_file
+from .track_cells import attach_constant_cols as attach_constant_cols
+
+__all__ = ["AGGREGATION_VERSION", "_encode_cell_key", "aggregate_points", "aggregate_track_file", "attach_constant_cols"]
 
 MANIFEST_DIR = ROOT_DIR / "manifests"
 DOCS_DIR = ROOT_DIR / "docs"
@@ -100,14 +51,6 @@ SUPPLEMENTARY_MANIFEST = MANIFEST_DIR / "bathymetry_entry_manifest_supplementary
 DIVERGENCE_AUDIT = MANIFEST_DIR / "intersect_divergence_audit.parquet"
 
 VALID_RUN_LABELS = ("sample", "test100", "full")
-AGGREGATION_VERSION = "ncei_cells_v0.1.0"
-SELECTION_POLICIES = (
-    "basic", "basic_native_good", "basic_native_good_valid_ping_navigation",
-    "basic_source_quality",
-)
-
-# Per-PRD 1-arcmin = 1/60°.
-CELL_SIZE_DEG = 1.0 / 60.0
 
 # Per-branch expected primary/regional file counts (per Step 04 audit doc).
 EXPECTED_SINGLEBEAM_FILES = 5_365
@@ -120,38 +63,6 @@ EXPECTED_REGIONAL_QUADRANTS = 3
 # so downstream tier calibration can demote without re-deriving the
 # audit signal).
 EXPLICIT_REVIEW_TRACK_IDS = frozenset({"f-10-89-cp"})
-
-# Streaming batch size for the M.rar combined parquet (~38M rows/quadrant,
-# 113M total). Matches the 05/06 streaming convention.
-MRAR_BATCH_SIZE = 500_000
-
-# Canonical output column order. Add-only contract: never remove, never
-# rename. Matches the brief verbatim.
-OUTPUT_COLUMNS: list[str] = [
-    "track_id",
-    "source_type",
-    "source_completeness",
-    "instrument_class_pred",
-    "branch",
-    "cell_id",
-    "lon_bin",
-    "lat_bin",
-    "lon_center",
-    "lat_center",
-    "n_points_pass",
-    "n_unique_triples",
-    "duplicate_ratio",
-    "median_depth_m",
-    "mean_depth_m",
-    "std_depth_m",
-    "min_depth_m",
-    "max_depth_m",
-    "range_depth_m",
-    "iqr_depth_m",
-    "manual_review_flag",
-    "median_depth_m_all_points",
-    "median_depth_m_unique_triples",
-]
 
 # Top-level manifest column order.
 MANIFEST_COLUMNS: list[str] = [
@@ -251,522 +162,11 @@ def compose_output_path(branch: str, track_id: str, source_tag: str) -> Path:
 # Integer cell-key packing: both bins are already non-negative; multiply
 # lat by the lon bin span (21,601 to leave room for the +180° endpoint
 # rounding edge) and add lon. Round-trips losslessly.
-_LON_BIN_SPAN = 21_601  # 360 * 60 + 1 (allow inclusive upper bound)
-
-
-def _encode_cell_key(lon_bin: np.ndarray, lat_bin: np.ndarray) -> np.ndarray:
-    return lat_bin.astype(np.int64) * _LON_BIN_SPAN + lon_bin.astype(np.int64)
-
-
-def _decode_cell_key(key: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    lat_bin = (key // _LON_BIN_SPAN).astype(np.int64)
-    lon_bin = (key % _LON_BIN_SPAN).astype(np.int64)
-    return lon_bin, lat_bin
-
-
-def selection_columns(selection_policy: str) -> list[str]:
-    """Columns required by the explicit point-selection policy."""
-    if selection_policy not in SELECTION_POLICIES:
-        raise ValueError(f"unknown selection policy: {selection_policy}")
-    columns = ["lon", "lat", "depth_m_positive_down", "point_check_pass_basic"]
-    if selection_policy in {"basic_native_good", "basic_native_good_valid_ping_navigation"}:
-        columns.append("native_quality_state")
-    if selection_policy == "basic_native_good_valid_ping_navigation":
-        columns.append("valid_ping_navigation")
-    if selection_policy == "basic_source_quality":
-        columns.append("source_quality_usable")
-    return columns
-
-
-def point_selection_mask(points: pd.DataFrame, selection_policy: str = "basic") -> np.ndarray:
-    """Keep the legacy basic check unless native-good selection is requested."""
-    required = selection_columns(selection_policy)
-    missing = set(required) - set(points.columns)
-    if missing:
-        raise ValueError(f"{selection_policy} selection requires columns: {sorted(missing)}")
-    mask = points["point_check_pass_basic"].to_numpy(dtype=bool)
-    if selection_policy in {"basic_native_good", "basic_native_good_valid_ping_navigation"}:
-        mask = mask & points["native_quality_state"].eq("good").fillna(False).to_numpy(dtype=bool)
-    if selection_policy == "basic_native_good_valid_ping_navigation":
-        mask = mask & points["valid_ping_navigation"].fillna(False).to_numpy(dtype=bool)
-    if selection_policy == "basic_source_quality":
-        mask = mask & points["source_quality_usable"].fillna(False).to_numpy(dtype=bool)
-    return mask
-
-
-def record_exclusion_mask(points: pd.DataFrame, exclusions: pd.DataFrame | None) -> np.ndarray:
-    """Locate diagnosed records by their unchanged staging-record keys."""
-    mask = np.zeros(len(points), dtype=bool)
-    if exclusions is None or exclusions.empty:
-        return mask
-    for (filekey, ordinal), group in exclusions.groupby(["filekey", "file_ordinal"]):
-        mask |= (
-            points["filekey"].eq(filekey).to_numpy()
-            & points["file_ordinal"].eq(ordinal).to_numpy()
-            & points["staging_row"].isin(group["staging_row"]).to_numpy()
-        )
-    return mask
-
-
-def aggregate_points(points: pd.DataFrame) -> pd.DataFrame:
-    """Bin lon/lat into 1-arcmin cells and aggregate per cell.
-
-    Input must already be filtered to pass-basic rows and contain
-    columns lon, lat, depth_m_positive_down. Returns a DataFrame with
-    `cell_id` (string) plus per-cell stats.
-
-    Performance: keyed on a packed int64 `cell_key` rather than the
-    string `cell_id` until the very end. This matters at the M.rar
-    scale (~38M rows / ~9M cells per quadrant) where a string-keyed
-    pandas groupby is ~2 orders of magnitude slower than an
-    integer-keyed one (the limiting factor for a same-mount run is
-    cell_id formatting, not the underlying aggregation).
-
-    Duplicate-triple counting follows the same convention as
-    `06_supplementary_quality_check.py` Check B (verbatim):
-    pandas `DataFrame.duplicated(keep='first')` over the raw
-    `(lon, lat, depth_m_positive_down)` triple with exact float
-    equality — no rounding, no snapping. Per-cell scoping is achieved
-    by including `cell_key` as the leading column of the dedup key so
-    triples in different cells are counted independently.
-    """
-    empty_cols = [
-        "cell_id",
-        "lon_bin",
-        "lat_bin",
-        "lon_center",
-        "lat_center",
-        "n_points_pass",
-        "n_unique_triples",
-        "duplicate_ratio",
-        "median_depth_m",
-        "mean_depth_m",
-        "std_depth_m",
-        "min_depth_m",
-        "max_depth_m",
-        "range_depth_m",
-        "iqr_depth_m",
-        "median_depth_m_all_points",
-        "median_depth_m_unique_triples",
-    ]
-    if points.empty:
-        return pd.DataFrame(columns=empty_cols)
-
-    lon = points["lon"].to_numpy(dtype=np.float64)
-    lat = points["lat"].to_numpy(dtype=np.float64)
-    depth = points["depth_m_positive_down"].to_numpy(dtype=np.float64)
-
-    # ----- 1-arcmin binning (spec-canonical: +180/+90 offset, non-negative) -----
-    # The points have already passed Step 03A's valid_lon/valid_lat
-    # checks; this is just deterministic binning.
-    lon_bin = np.floor((lon + 180.0) * 60.0).astype(np.int64)
-    lat_bin = np.floor((lat + 90.0) * 60.0).astype(np.int64)
-    cell_key = _encode_cell_key(lon_bin, lat_bin)
-
-    # ----- Vectorized depth stats per cell, keyed by int cell_key -----
-    base_df = pd.DataFrame(
-        {"cell_key": cell_key, "depth": depth}
-    )
-    g_basic = base_df.groupby("cell_key", sort=False)["depth"]
-    stats = g_basic.agg(
-        n_points_pass="size",
-        median_depth_m="median",
-        mean_depth_m="mean",
-        std_depth_m=lambda s: s.std(ddof=1) if len(s) > 1 else float("nan"),
-        min_depth_m="min",
-        max_depth_m="max",
-    )
-    # Quantile in one pass; pandas returns a MultiIndex (cell_key, q).
-    qres = g_basic.quantile([0.25, 0.75]).unstack(level=-1)
-    qres.columns = ["q25_depth_m", "q75_depth_m"]
-    iqr = qres["q75_depth_m"] - qres["q25_depth_m"]
-
-    # ----- Per-cell duplicate-triple counting (single pass) -----
-    # Per-cell scoping via cell_key in the dedup key: identical
-    # (lon, lat, depth) in two different cells stay as separate unique
-    # triples; only an exact repeat within the same cell counts as a
-    # duplicate.
-    triples = pd.DataFrame(
-        {"cell_key": cell_key, "lon": lon, "lat": lat, "depth": depth}
-    )
-    dup_mask = triples.duplicated(
-        subset=["cell_key", "lon", "lat", "depth"], keep="first"
-    )
-    unique_df = triples.loc[~dup_mask]
-    n_unique_per_cell = unique_df.groupby("cell_key", sort=False).size()
-    median_unique_per_cell = (
-        unique_df.groupby("cell_key", sort=False)["depth"].median()
-    )
-
-    # ----- Assemble per-cell row table -----
-    cell_keys = stats.index.to_numpy(dtype=np.int64)
-    n_points_pass = stats["n_points_pass"].to_numpy(dtype=np.int64)
-    n_unique = (
-        n_unique_per_cell.reindex(stats.index).fillna(0).to_numpy(dtype=np.int64)
-    )
-    median_unique = (
-        median_unique_per_cell.reindex(stats.index).to_numpy(dtype=np.float64)
-    )
-
-    lon_bin_g, lat_bin_g = _decode_cell_key(cell_keys)
-    median_d = stats["median_depth_m"].to_numpy(dtype=np.float64)
-    out = pd.DataFrame(
-        {
-            "cell_key": cell_keys,
-            "lon_bin": lon_bin_g,
-            "lat_bin": lat_bin_g,
-            "lon_center": -180.0 + (lon_bin_g + 0.5) / 60.0,
-            "lat_center": -90.0 + (lat_bin_g + 0.5) / 60.0,
-            "n_points_pass": n_points_pass,
-            "n_unique_triples": n_unique,
-            "duplicate_ratio": np.where(
-                n_points_pass > 0, 1.0 - n_unique / n_points_pass, 0.0
-            ),
-            "median_depth_m": median_d,
-            "mean_depth_m": stats["mean_depth_m"].to_numpy(dtype=np.float64),
-            "std_depth_m": stats["std_depth_m"].to_numpy(dtype=np.float64),
-            "min_depth_m": stats["min_depth_m"].to_numpy(dtype=np.float64),
-            "max_depth_m": stats["max_depth_m"].to_numpy(dtype=np.float64),
-            "iqr_depth_m": iqr.reindex(stats.index).to_numpy(dtype=np.float64),
-            "median_depth_m_all_points": median_d,
-            "median_depth_m_unique_triples": median_unique,
-        }
-    )
-    out["range_depth_m"] = out["max_depth_m"] - out["min_depth_m"]
-
-    # Compose the string cell_id once on the cell-level table (NOT on the
-    # 38M-row M.rar input). Format: f"1min_{lat_bin}_{lon_bin}" per
-    # `data-contracts.md` (cell-id formula MUST match exactly so Step 04b
-    # / downstream JAMSTEC joins succeed).
-    out["cell_id"] = (
-        "1min_"
-        + out["lat_bin"].astype(str)
-        + "_"
-        + out["lon_bin"].astype(str)
-    )
-
-    # Sort by cell_id string for deterministic file ordering.
-    out = out.drop(columns=["cell_key"]).sort_values("cell_id").reset_index(drop=True)
-    # Reorder to canonical preview order; downstream `attach_constant_cols`
-    # will pull only OUTPUT_COLUMNS in the contract order.
-    return out[
-        [
-            "cell_id",
-            "lon_bin",
-            "lat_bin",
-            "lon_center",
-            "lat_center",
-            "n_points_pass",
-            "n_unique_triples",
-            "duplicate_ratio",
-            "median_depth_m",
-            "mean_depth_m",
-            "std_depth_m",
-            "min_depth_m",
-            "max_depth_m",
-            "range_depth_m",
-            "iqr_depth_m",
-            "median_depth_m_all_points",
-            "median_depth_m_unique_triples",
-        ]
-    ]
-
-
-def attach_constant_cols(
-    cell_df: pd.DataFrame,
-    *,
-    track_id: str,
-    source_type: str,
-    source_completeness: str,
-    instrument_class_pred: str,
-    branch: str,
-    manual_review_flag: bool,
-) -> pd.DataFrame:
-    """Add the constant identification columns and order to the brief schema."""
-    df = cell_df.copy()
-    df["track_id"] = str(track_id)
-    df["source_type"] = str(source_type)
-    df["source_completeness"] = str(source_completeness)
-    df["instrument_class_pred"] = str(instrument_class_pred)
-    df["branch"] = str(branch)
-    df["manual_review_flag"] = bool(manual_review_flag)
-
-    # Reorder to match OUTPUT_COLUMNS.
-    for col in OUTPUT_COLUMNS:
-        if col not in df.columns:
-            raise ValueError(f"missing required output column: {col}")
-    df = df[OUTPUT_COLUMNS]
-    return df
 
 
 # ---------------------------------------------------------------------------
 # Per-input drivers (singlebeam / multibeam_ncei = per-track; regional_mrar = per-quadrant)
 # ---------------------------------------------------------------------------
-def aggregate_track_file(
-    *,
-    input_path: Path,
-    output_path: Path,
-    track_id: str,
-    source_type: str,
-    source_completeness: str,
-    instrument_class_pred: str,
-    branch: str,
-    manual_review_flag: bool,
-    overwrite: bool,
-    selection_policy: str = "basic",
-    batch_size: int | None = None,
-    excluded_records: pd.DataFrame | None = None,
-) -> dict:
-    """Aggregate checked points, optionally reading selected rows in batches."""
-    if not input_path.exists():
-        raise FileNotFoundError(f"input parquet not found: {input_path}")
-    if output_path.exists() and not overwrite:
-        raise FileExistsError(
-            f"output exists; pass --overwrite to replace: {output_path}"
-        )
-
-    start = datetime.now()
-    columns = selection_columns(selection_policy)
-    if excluded_records is not None and not excluded_records.empty:
-        columns += ["filekey", "file_ordinal", "staging_row"]
-    missing = set(columns) - set(pq.read_schema(input_path).names)
-    if missing:
-        raise ValueError(f"{input_path}: {selection_policy} selection missing {sorted(missing)}")
-    if batch_size is None:
-        frames = [pd.read_parquet(input_path, columns=columns)]
-    else:
-        frames = (batch.to_pandas() for batch in pq.ParquetFile(input_path).iter_batches(
-            batch_size=batch_size, columns=columns
-        ))
-    pieces = []
-    n_input = n_basic = n_selected = n_excluded = 0
-    for df in frames:
-        mask = point_selection_mask(df, selection_policy)
-        excluded = record_exclusion_mask(df, excluded_records)
-        n_input += len(df)
-        n_basic += int(df["point_check_pass_basic"].sum())
-        n_excluded += int((mask & excluded).sum())
-        mask &= ~excluded
-        n_selected += int(mask.sum())
-        pieces.append(df.loc[mask, ["lon", "lat", "depth_m_positive_down"]])
-    valid = pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(
-        columns=["lon", "lat", "depth_m_positive_down"]
-    )
-    del pieces, frames
-
-    cell_df = aggregate_points(valid)
-    del valid
-    out_df = attach_constant_cols(
-        cell_df,
-        track_id=track_id,
-        source_type=source_type,
-        source_completeness=source_completeness,
-        instrument_class_pred=instrument_class_pred,
-        branch=branch,
-        manual_review_flag=manual_review_flag,
-    )
-    atomic_write_parquet(out_df, output_path)
-
-    elapsed = (datetime.now() - start).total_seconds()
-    n_cells = int(len(out_df))
-    n_points_total = int(out_df["n_points_pass"].sum()) if n_cells else 0
-    if n_points_total != n_selected:
-        raise AssertionError(f"L1 selected {n_selected} != L2 points {n_points_total}")
-    n_unique_total = int(out_df["n_unique_triples"].sum()) if n_cells else 0
-    overall_dup = (
-        0.0
-        if n_points_total == 0
-        else 1.0 - n_unique_total / n_points_total
-    )
-    return {
-        "track_id": track_id,
-        "branch": branch,
-        "source_type": source_type,
-        "instrument_class_pred": instrument_class_pred,
-        "input_path": os.path.relpath(input_path, REPO_ROOT),
-        "output_path": os.path.relpath(output_path, REPO_ROOT),
-        "n_cells": n_cells,
-        "n_points_pass_total": n_points_total,
-        "n_unique_triples_total": n_unique_total,
-        "duplicate_ratio_overall": float(overall_dup),
-        "manual_review_flag": bool(manual_review_flag),
-        "runtime_seconds": float(elapsed),
-        "aggregation_version": AGGREGATION_VERSION,
-        "selection_policy": selection_policy,
-        "n_input_rows": n_input,
-        "n_pass_basic": n_basic,
-        "n_selected": n_selected,
-        "n_excluded_selected_records": n_excluded,
-    }
-
-
-def aggregate_mrar(
-    *,
-    entries: pd.DataFrame,
-    overwrite: bool,
-    logger: logging.Logger,
-    selection_policy: str = "basic",
-) -> list[dict]:
-    """Stream the M.rar combined parquet and write ONE output per quadrant.
-
-    Partitioning by the in-parquet `track_id` column (NOT by file). All 3
-    quadrant rows in `entries` point at the same `input_path` shared
-    parquet; we read it once and split in-memory.
-
-    Approach: accumulate per-quadrant DataFrames of (lon, lat, depth)
-    pass-basic rows across all batches, then run the same
-    `aggregate_points` per quadrant. M.rar per-quadrant point counts are
-    ~25–50M; each (lon, lat, depth) DataFrame is ~600MB at 25M float64 ×
-    3 cols, ~1.2GB for the worst 50M quadrant. Acceptable for a
-    machine with ~30+GB free (`/mnt/data2` host) and avoids the
-    streaming-groupby complexity of multi-batch aggregation that would
-    re-sort cell_id keys across batches.
-    """
-    if entries.empty:
-        return []
-
-    # All 3 rows should point at the same Step-03A output parquet
-    # (`points_checked/bathymetry_points.parquet`); assert that.
-    # Reading from `points_checked/` is mandatory per the Step 04A
-    # brief (the PR-F raw `archive/zhoushuai_processed_M/bathymetry_points.parquet`
-    # is explicitly rejected — that one has not been point-checked).
-    checked_paths = entries["output_path"].astype(str).unique().tolist()
-    if len(checked_paths) != 1:
-        raise ValueError(
-            f"regional_mrar entries do not share a single output_path: {checked_paths}"
-        )
-    checked_rel = checked_paths[0]
-    if "/points_checked/" not in checked_rel:
-        raise ValueError(
-            f"regional_mrar output_path must point at points_checked/: {checked_rel}"
-        )
-    input_path = repo_path(checked_rel)
-    if not input_path.exists():
-        raise FileNotFoundError(f"M.rar points_checked parquet not found: {input_path}")
-
-    # Pre-check each output exists / overwrite.
-    quadrant_meta: dict[str, dict] = {}
-    for _, e in entries.iterrows():
-        tid = str(e["track_id"])
-        out_path = compose_output_path("regional_mrar", tid, "")
-        if out_path.exists() and not overwrite:
-            raise FileExistsError(
-                f"output exists; pass --overwrite to replace: {out_path}"
-            )
-        quadrant_meta[tid] = {
-            "entry": e,
-            "output_path": out_path,
-            "lon": [],
-            "lat": [],
-            "depth": [],
-            "n_total_pass": 0,
-        }
-
-    pf = pq.ParquetFile(input_path)
-    selected_ids = set(quadrant_meta.keys())
-    n_batches = 0
-    n_rows_total = 0
-    start_stream = datetime.now()
-    for batch in pf.iter_batches(
-        batch_size=MRAR_BATCH_SIZE,
-        columns=["track_id", *selection_columns(selection_policy)],
-    ):
-        n_batches += 1
-        bdf = batch.to_pandas()
-        n_rows_total += len(bdf)
-        if bdf.empty:
-            continue
-
-        # Apply pass-basic + selected-track filter in pyarrow-friendly order.
-        bdf = bdf[point_selection_mask(bdf, selection_policy)]
-        if bdf.empty:
-            continue
-        for tid, sub in bdf.groupby("track_id", sort=False):
-            tid_str = str(tid)
-            if tid_str not in selected_ids:
-                continue
-            meta = quadrant_meta[tid_str]
-            meta["lon"].append(sub["lon"].to_numpy(dtype=np.float64))
-            meta["lat"].append(sub["lat"].to_numpy(dtype=np.float64))
-            meta["depth"].append(sub["depth_m_positive_down"].to_numpy(dtype=np.float64))
-            meta["n_total_pass"] += int(len(sub))
-
-        if n_batches % 20 == 0 or n_batches == 1:
-            logger.info(
-                "  mrar batch %d: cum_rows_read=%d", n_batches, n_rows_total
-            )
-    stream_elapsed = (datetime.now() - start_stream).total_seconds()
-    logger.info(
-        "  mrar streaming done: %d batches, %d rows, %.1fs",
-        n_batches,
-        n_rows_total,
-        stream_elapsed,
-    )
-
-    results: list[dict] = []
-    for tid, meta in quadrant_meta.items():
-        entry = meta["entry"]
-        agg_start = datetime.now()
-        if meta["n_total_pass"] == 0:
-            valid_df = pd.DataFrame(columns=["lon", "lat", "depth_m_positive_down"])
-        else:
-            valid_df = pd.DataFrame(
-                {
-                    "lon": np.concatenate(meta["lon"]),
-                    "lat": np.concatenate(meta["lat"]),
-                    "depth_m_positive_down": np.concatenate(meta["depth"]),
-                }
-            )
-        # Free the per-batch lists ASAP — the concat made a copy.
-        meta["lon"].clear()
-        meta["lat"].clear()
-        meta["depth"].clear()
-
-        cell_df = aggregate_points(valid_df)
-        mrf = derive_manual_review_flag(entry)
-        out_df = attach_constant_cols(
-            cell_df,
-            track_id=tid,
-            source_type=str(entry["source_type"]),
-            source_completeness=str(entry["source_completeness"]),
-            instrument_class_pred=str(entry["instrument_class_pred"]),
-            branch="regional_mrar",
-            manual_review_flag=mrf,
-        )
-        atomic_write_parquet(out_df, meta["output_path"])
-
-        n_cells = int(len(out_df))
-        n_points_total = int(out_df["n_points_pass"].sum()) if n_cells else 0
-        n_unique_total = int(out_df["n_unique_triples"].sum()) if n_cells else 0
-        overall_dup = (
-            0.0
-            if n_points_total == 0
-            else 1.0 - n_unique_total / n_points_total
-        )
-        elapsed = (datetime.now() - agg_start).total_seconds()
-        # Charge the streaming wall time to the first quadrant only so
-        # the manifest reflects total Step-04A work for the corpus.
-        # (Simpler: spread evenly.) We pick "spread evenly" so the
-        # manifest stays additive without per-row gymnastics.
-        share = stream_elapsed / max(1, len(quadrant_meta))
-        results.append(
-            {
-                "track_id": tid,
-                "branch": "regional_mrar",
-                "source_type": str(entry["source_type"]),
-                "instrument_class_pred": str(entry["instrument_class_pred"]),
-                "input_path": str(input_path.relative_to(REPO_ROOT)),
-                "output_path": str(meta["output_path"].relative_to(REPO_ROOT)),
-                "n_cells": n_cells,
-                "n_points_pass_total": n_points_total,
-                "n_unique_triples_total": n_unique_total,
-                "duplicate_ratio_overall": float(overall_dup),
-                "manual_review_flag": bool(mrf),
-                "runtime_seconds": float(elapsed + share),
-                "aggregation_version": AGGREGATION_VERSION,
-            }
-        )
-    return results
 
 
 # ---------------------------------------------------------------------------
@@ -883,170 +283,6 @@ def select_workload(
 # ---------------------------------------------------------------------------
 # Reporting (markdown_table comes from _common.script_utils)
 # ---------------------------------------------------------------------------
-def make_report(
-    *,
-    manifest_df: pd.DataFrame,
-    run_label: str,
-    elapsed_s: float,
-    n_processed: int,
-    n_errors: int,
-    paths: dict[str, Path],
-    workload_expected: dict[str, int],
-    workload_observed: dict[str, int],
-) -> str:
-    lines: list[str] = []
-    lines.append("# NCEI Step 04A — Per-file 1-arcmin Cell Aggregation Report")
-    lines.append("")
-    lines.append(f"Generated: {datetime.now(timezone.utc).isoformat()}")
-    lines.append(f"Run label: `{run_label}`")
-    lines.append(f"Aggregation version: `{AGGREGATION_VERSION}`")
-    lines.append(f"Cell size: 1 arc-minute (1/60°)")
-    lines.append(f"Elapsed: {elapsed_s:.1f}s")
-    lines.append(f"Inputs processed: {n_processed:,}")
-    lines.append(f"Errors: {n_errors:,}")
-    lines.append("")
-
-    # ---- branch totals ----
-    lines.append("## 1. Per-branch totals")
-    lines.append("")
-    if len(manifest_df):
-        roll = (
-            manifest_df.groupby("branch")
-            .agg(
-                files=("track_id", "size"),
-                cells=("n_cells", "sum"),
-                pass_points=("n_points_pass_total", "sum"),
-                unique_triples=("n_unique_triples_total", "sum"),
-                avg_runtime_s=("runtime_seconds", "mean"),
-                manual_review=("manual_review_flag", "sum"),
-            )
-            .reset_index()
-        )
-        roll["overall_dup_ratio"] = np.where(
-            roll["pass_points"] > 0,
-            1.0 - roll["unique_triples"] / roll["pass_points"],
-            0.0,
-        )
-        lines.extend(markdown_table(roll))
-    else:
-        lines.append("_No inputs processed._")
-        lines.append("")
-
-    # ---- expected vs observed (sample-/test100-aware) ----
-    lines.append("## 2. Expected vs observed workload per branch")
-    lines.append("")
-    rows = []
-    for br in ("singlebeam", "multibeam_ncei", "regional_mrar"):
-        rows.append(
-            {
-                "branch": br,
-                "expected": workload_expected.get(br, 0),
-                "observed": workload_observed.get(br, 0),
-                "ok": workload_expected.get(br, 0) == workload_observed.get(br, 0),
-            }
-        )
-    lines.extend(markdown_table(pd.DataFrame(rows)))
-
-    # ---- dup_ratio distribution per branch ----
-    lines.append("## 3. duplicate_ratio_overall distribution per branch")
-    lines.append("")
-    if len(manifest_df):
-        rows = []
-        for br, sub in manifest_df.groupby("branch"):
-            q = sub["duplicate_ratio_overall"].quantile([0.0, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0])
-            rows.append(
-                {
-                    "branch": br,
-                    "files": int(len(sub)),
-                    "p0": float(q.iloc[0]),
-                    "p25": float(q.iloc[1]),
-                    "p50": float(q.iloc[2]),
-                    "p75": float(q.iloc[3]),
-                    "p90": float(q.iloc[4]),
-                    "p99": float(q.iloc[5]),
-                    "max": float(q.iloc[6]),
-                }
-            )
-        lines.extend(markdown_table(pd.DataFrame(rows)))
-    else:
-        lines.append("_No inputs processed._")
-        lines.append("")
-
-    # ---- manual_review_flag summary ----
-    lines.append("## 4. manual_review_flag tracks (informational; not excluded)")
-    lines.append("")
-    if len(manifest_df):
-        flagged = manifest_df[manifest_df["manual_review_flag"]].sort_values(
-            ["branch", "track_id"]
-        )
-        lines.append(f"Total flagged: {len(flagged):,}")
-        lines.append("")
-        if len(flagged):
-            lines.extend(
-                markdown_table(
-                    flagged[
-                        [
-                            "track_id",
-                            "branch",
-                            "source_type",
-                            "n_cells",
-                            "n_points_pass_total",
-                            "duplicate_ratio_overall",
-                        ]
-                    ]
-                )
-            )
-    else:
-        lines.append("_No inputs processed._")
-        lines.append("")
-
-    # ---- top dup_ratio cases per branch ----
-    lines.append("## 5. Highest duplicate_ratio_overall files per branch (top 10)")
-    lines.append("")
-    if len(manifest_df):
-        for br, sub in manifest_df.groupby("branch"):
-            lines.append(f"### {br}")
-            lines.append("")
-            top = sub.sort_values("duplicate_ratio_overall", ascending=False).head(10)
-            lines.extend(
-                markdown_table(
-                    top[
-                        [
-                            "track_id",
-                            "n_cells",
-                            "n_points_pass_total",
-                            "n_unique_triples_total",
-                            "duplicate_ratio_overall",
-                        ]
-                    ]
-                )
-            )
-
-    # ---- output paths ----
-    lines.append("## 6. Output paths")
-    lines.append("")
-    path_rows = [
-        {"kind": "manifest (parquet)", "path": str(paths["manifest_pq"].relative_to(REPO_ROOT))},
-        {"kind": "manifest (tsv)", "path": str(paths["manifest_tsv"].relative_to(REPO_ROOT))},
-        {"kind": "report (this file)", "path": str(paths["report_md"].relative_to(REPO_ROOT))},
-        {"kind": "singlebeam file_cells dir", "path": str(OUT_SB_DIR.relative_to(REPO_ROOT))},
-        {"kind": "multibeam_ncei file_cells dir", "path": str(OUT_MB_DIR.relative_to(REPO_ROOT))},
-        {"kind": "regional_mrar file_cells dir", "path": str(OUT_REG_DIR.relative_to(REPO_ROOT))},
-    ]
-    lines.extend(markdown_table(pd.DataFrame(path_rows)))
-
-    # ---- cross-link ----
-    lines.append("## 7. References")
-    lines.append("")
-    lines.append("- Design audit: `ncei/docs/step04_aggregation_design_audit.md`")
-    lines.append("- Step 03A output: `ncei/manifests/bathymetry_entry_manifest.parquet`")
-    lines.append("- Step 03B supplement: `ncei/manifests/bathymetry_entry_manifest_supplementary.parquet`")
-    lines.append(
-        "- Duplicate-triple convention: `pd.DataFrame({'lon','lat','depth'}).duplicated(keep='first')` "
-        "with exact float equality — same as `06_supplementary_quality_check.py` Check B."
-    )
-    lines.append("")
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1272,7 +508,17 @@ def main(argv: list[str] | None = None) -> int:
     if len(mrar_work):
         logger.info("Regional M.rar aggregation: %d quadrants", len(mrar_work))
         try:
+            output_paths = {
+                str(row.track_id): compose_output_path("regional_mrar", str(row.track_id), "")
+                for row in mrar_work.itertuples()
+            }
+            manual_reviews = {
+                str(row.track_id): derive_manual_review_flag(row)
+                for _, row in mrar_work.iterrows()
+            }
             mrar_results = aggregate_mrar(
+                output_paths=output_paths,
+                manual_reviews=manual_reviews,
                 entries=mrar_work,
                 overwrite=args.overwrite,
                 logger=logger,
@@ -1387,6 +633,7 @@ def main(argv: list[str] | None = None) -> int:
         paths=paths,
         workload_expected=workload_expected,
         workload_observed=workload_observed,
+        aggregation_version=AGGREGATION_VERSION, out_mb_dir=OUT_MB_DIR, out_reg_dir=OUT_REG_DIR, out_sb_dir=OUT_SB_DIR, repo_root=REPO_ROOT,
     )
     atomic_write_text(report_text, paths["report_md"])
 

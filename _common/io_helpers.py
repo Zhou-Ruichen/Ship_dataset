@@ -28,20 +28,3 @@ def read_xyz_lonlat(path: Path) -> tuple[np.ndarray, np.ndarray]:
         # Single-row file → (2,), reshape so unpacking below still works.
         data = data.reshape(1, 2)
     return data[:, 0], data[:, 1]
-
-
-def read_nc_lonlat(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Read lon, lat from an MGD77+ NetCDF trackline (.nc) file.
-
-    netCDF4 auto-applies the `scale_factor` attribute so values come back
-    as float64 degrees. Masked entries are filled with NaN for downstream
-    safety, then filtered out.
-    """
-    import netCDF4 as nc  # local import — only loaded when reading .nc
-
-    with nc.Dataset(path) as ds:
-        lon = np.asarray(ds.variables["lon"][:], dtype=np.float64)
-        lat = np.asarray(ds.variables["lat"][:], dtype=np.float64)
-    # Drop NaN entries (rare, but possible if upstream marked invalid rows).
-    finite = np.isfinite(lon) & np.isfinite(lat)
-    return lon[finite], lat[finite]

@@ -23,9 +23,7 @@ Run from repo root:
 from __future__ import annotations
 
 import argparse
-import json
 import logging
-import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -38,6 +36,7 @@ import pandas as pd
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 from _common.file_io import atomic_write_parquet, atomic_write_text
+from _common.io_manifest import write_product_manifest
 NCEI_ROOT = REPO_ROOT / "ncei"
 from . import crossover as STEP09
 SCRIPT24_PATH = Path(STEP09.__file__)
@@ -451,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     atomic_write_parquet(pd.DataFrame(tile_rows), OUT_ROOT / "tile_summary.parquet")
     runtime_s = time.time() - start
     write_report(events, summary, qc, spot, sign, runtime_s)
-    atomic_write_text(json.dumps({
+    write_product_manifest(OUT_ROOT / "product_manifest.json", {
         "name": "global_singlebeam_crossover_audit",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "created_by": f"{sys.executable} -m ncei.trackline global-crossover --overwrite",
@@ -466,6 +465,6 @@ def main(argv: list[str] | None = None) -> int:
         "regional_mrar": "excluded",
         "gebco": "not used",
         "randomness": "none",
-    }, indent=2) + "\n", OUT_ROOT / "product_manifest.json")
+    })
     print(f"Wrote {len(events)} global crossovers; six-region counts match={spot.matched.all()}.")
     return 0

@@ -27,15 +27,14 @@ Run from repo root:
 
 import argparse
 import logging
-import os
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
+from _common.cell_tiers import classify_tiers
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
 
 from ._paths import PROJECT_ROOT
@@ -73,23 +72,13 @@ TSV_MAX_ROWS = 10000
 # Quality tier classification
 # ---------------------------------------------------------------------------
 
-def classify_tier(row):
-    """A_tier: multi-cruise, multi-file-cell, low spread, sufficient points."""
-    if (
-        row["n_cruises_guess"] >= 2
-        and row["n_file_cells"] >= 2
-        and row["iqr_depth_between_file_cells"] <= 50
-        and row["n_points_total"] >= 100
-    ):
-        return "A_tier"
-    if (
-        row["n_points_total"] >= 50
-        and row["range_depth_file_cell"] <= 500
-    ):
-        return "B_tier"
-    return "C_tier"
-
-
+TIER_A = (
+    ("n_cruises_guess", ">=", 2),
+    ("n_file_cells", ">=", 2),
+    ("iqr_depth_between_file_cells", "<=", 50),
+    ("n_points_total", ">=", 100),
+)
+TIER_B = (("n_points_total", ">=", 50), ("range_depth_file_cell", "<=", 500))
 TIER_WEIGHT = {"A_tier": 1.0, "B_tier": 0.7, "C_tier": 0.4}
 
 
@@ -137,24 +126,8 @@ def run(args):
     # ── 3. Quality tier classification ────────────────────────────────────
     log.info("Classifying quality tiers ...")
 
-    is_a = (
-        (primary["n_cruises_guess"] >= 2)
-        & (primary["n_file_cells"] >= 2)
-        & (primary["iqr_depth_between_file_cells"] <= 50)
-        & (primary["n_points_total"] >= 100)
-    )
-    is_b = (
-        ~is_a
-        & (primary["n_points_total"] >= 50)
-        & (primary["range_depth_file_cell"] <= 500)
-    )
-    is_c = ~is_a & ~is_b
-
-    primary["quality_tier"] = "C_tier"
-    primary.loc[is_b, "quality_tier"] = "B_tier"
-    primary.loc[is_a, "quality_tier"] = "A_tier"
-
-    primary["validation_weight"] = primary["quality_tier"].map(TIER_WEIGHT)
+    tiers = classify_tiers(primary, a=TIER_A, b=TIER_B, weights=TIER_WEIGHT)
+    primary[["quality_tier", "validation_weight"]] = tiers
     primary["use_for_primary_validation"] = True
     primary["use_for_sensitivity_validation"] = False
 

@@ -44,11 +44,11 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import logging
+
+import argparse
 import math
-import os
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -63,6 +63,7 @@ from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_writ
 from _common.script_utils import setup_logging
 
 from .point_coordinates import normalize_lon, sanitize_lat
+from .standardize_singlebeam_report import make_report
 
 NC_DIR = ROOT_DIR / "tracklines_nc"
 MANIFEST_DIR = ROOT_DIR / "manifests"
@@ -446,144 +447,6 @@ def load_filtered_manifest(manifest_path: Path, logger: logging.Logger) -> pd.Da
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def markdown_table(df: pd.DataFrame, max_rows: int = 20) -> list[str]:
-    if len(df) == 0:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-    for _, row in preview.iterrows():
-        vals = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, float):
-                vals.append(f"{val:.3f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
-def make_report(
-    manifest_df: pd.DataFrame,
-    errors: list[dict],
-    run_label: str,
-    elapsed_s: float,
-    tracks_in: int,
-) -> str:
-    lines: list[str] = []
-    lines.append("# NCEI Singlebeam Standardization Report (PR-E2)")
-    lines.append("")
-    lines.append(f"Generated: {datetime.now(timezone.utc).isoformat()}")
-    lines.append(f"Run label: `{run_label}`")
-    lines.append(f"Standardization version: `{STANDARDIZATION_VERSION}`")
-    lines.append(f"Elapsed: {elapsed_s:.1f}s")
-    lines.append(f"Tracks in (after manifest filter): {tracks_in:,}")
-    lines.append(f"Tracks standardized: {len(manifest_df):,}")
-    lines.append(f"Errors: {len(errors):,}")
-    if "n_warnings" in manifest_df.columns:
-        lines.append(f"Total per-point warnings: {int(manifest_df['n_warnings'].sum()):,}")
-    lines.append("")
-
-    if len(manifest_df) == 0:
-        lines.append("No tracks standardized.")
-        if errors:
-            lines.append("")
-            lines.append("## Errors")
-            lines.append("")
-            lines.extend(markdown_table(pd.DataFrame(errors), max_rows=20))
-        return "\n".join(lines)
-
-    lines.append("## Source completeness counts")
-    lines.append("")
-    sc = manifest_df.groupby("source_completeness", dropna=False).size().reset_index(name="tracks")
-    lines.extend(markdown_table(sc))
-
-    lines.append("## Depth-sign-raw counts")
-    lines.append("")
-    ds_sign = manifest_df.groupby("depth_sign_raw", dropna=False).size().reset_index(name="tracks")
-    lines.extend(markdown_table(ds_sign))
-
-    lines.append("## Field availability")
-    lines.append("")
-    field_row = {
-        "tracks": len(manifest_df),
-        "has_time": int(manifest_df["has_time"].sum()),
-        "has_gobs": int(manifest_df["has_gobs"].sum()),
-        "has_faa": int(manifest_df["has_faa"].sum()),
-    }
-    lines.extend(markdown_table(pd.DataFrame([field_row])))
-
-    lines.append("## Geometry / depth ranges")
-    lines.append("")
-    stats = {
-        "n_points_in_total": int(manifest_df["n_points_in"].sum()),
-        "n_points_out_total": int(manifest_df["n_points_out"].sum()),
-        "n_points_in_per_track_min": int(manifest_df["n_points_in"].min()),
-        "n_points_in_per_track_max": int(manifest_df["n_points_in"].max()),
-        "lon_min": float(manifest_df["bbox_lon_min"].min()),
-        "lon_max": float(manifest_df["bbox_lon_max"].max()),
-        "lat_min": float(manifest_df["bbox_lat_min"].min()),
-        "lat_max": float(manifest_df["bbox_lat_max"].max()),
-        "depth_min_overall": float(manifest_df["depth_min"].min()),
-        "depth_max_overall": float(manifest_df["depth_max"].max()),
-    }
-    lines.extend(markdown_table(pd.DataFrame([stats])))
-
-    if manifest_df["has_time"].any():
-        with_time = manifest_df[manifest_df["has_time"]]
-        lines.append("## Time range (tracks with time only)")
-        lines.append("")
-        time_stats = {
-            "tracks_with_time": int(len(with_time)),
-            "time_min_overall": str(with_time["time_min"].min()),
-            "time_max_overall": str(with_time["time_max"].max()),
-        }
-        lines.extend(markdown_table(pd.DataFrame([time_stats])))
-
-    lines.append("## Warnings rollup")
-    lines.append("")
-    n_with_warn = int((manifest_df["n_warnings"] > 0).sum())
-    lines.append(f"Tracks with one or more sign-anomaly points: {n_with_warn:,}")
-    lines.append(f"Total sign-anomaly points across all tracks: {int(manifest_df['n_warnings'].sum()):,}")
-    lines.append("")
-    if n_with_warn:
-        warn_top = manifest_df[manifest_df["n_warnings"] > 0].sort_values(
-            "n_warnings", ascending=False
-        )[["track_id", "depth_sign_raw", "n_points_out", "n_warnings"]].head(20)
-        lines.extend(markdown_table(warn_top))
-
-    lines.append("## Depth clip rollup (PR-F: depth > 11,500m → NaN)")
-    lines.append("")
-    n_with_clip = int((manifest_df["n_clipped"] > 0).sum())
-    lines.append(f"Tracks with one or more clipped points: {n_with_clip:,}")
-    lines.append(
-        f"Total clipped points across all tracks: {int(manifest_df['n_clipped'].sum()):,}"
-    )
-    lines.append("")
-    if n_with_clip:
-        clip_top = manifest_df[manifest_df["n_clipped"] > 0].sort_values(
-            "n_clipped", ascending=False
-        )[["track_id", "depth_sign_raw", "n_points_out", "n_clipped"]].head(20)
-        lines.extend(markdown_table(clip_top))
-
-    if errors:
-        lines.append("## Errors (top 20)")
-        lines.append("")
-        err_df = pd.DataFrame(errors)
-        lines.extend(markdown_table(err_df, max_rows=20))
-
-    lines.append("## Output paths")
-    lines.append("")
-    lines.append(f"- Per-track parquet dir: `ncei/derived/singlebeam/points_raw/`")
-    lines.append(f"- Aggregate manifest (parquet): `ncei/manifests/singlebeam_points_raw_manifest{'_' + run_label if run_label != 'full' else ''}.parquet`")
-    lines.append(f"- Aggregate manifest (tsv): `ncei/manifests/singlebeam_points_raw_manifest{'_' + run_label if run_label != 'full' else ''}.tsv`")
-    lines.append("")
-
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -715,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         tsv_df = manifest_df.head(500).copy()
     atomic_write_tsv(tsv_df, paths["manifest_tsv"])
     atomic_write_text(
-        make_report(manifest_df, errors, args.run_label, elapsed_s, tracks_in=len(work)),
+        make_report(manifest_df, errors, args.run_label, elapsed_s, tracks_in=len(work), standardization_version=STANDARDIZATION_VERSION),
         paths["report_md"],
     )
     atomic_write_tsv(pd.DataFrame(errors), paths["errors_tsv"])

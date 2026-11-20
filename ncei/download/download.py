@@ -1,7 +1,6 @@
 """Disk comparison and parallel resumable file acquisition."""
 
 import concurrent.futures as cf
-import hashlib
 import json
 import threading
 import time
@@ -9,19 +8,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from _common.io_manifest import sha256_file as sha256_file
+
 from .inventory import target_path, write_json
 from .transport import DiskFloorError, TRANSFER_TIMEOUT, header_total
-
-HASH_BLOCK_SIZE = 1024 * 1024
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(HASH_BLOCK_SIZE), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
 
 def missing_reason(item: dict, path: Path) -> str | None:
     if not path.exists():

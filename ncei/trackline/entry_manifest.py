@@ -59,10 +59,11 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import logging
+
+import argparse
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -78,8 +79,10 @@ REPO_ROOT = ROOT_DIR.parent   # ship/
 from _common.file_io import atomic_write_parquet, atomic_write_text, atomic_write_tsv
 from _common.script_utils import setup_logging
 
-from .point_qc import (
-    CHECK_VERSION, FLAG_COLUMNS, attach_flag_columns, compute_flag_arrays, summarize_flags,
+from .point_qc import CHECK_VERSION, FLAG_COLUMNS, attach_flag_columns, compute_flag_arrays, summarize_flags
+from .entry_manifest_report import make_report
+from .entry_rows import (
+    build_entry_rows,
 )
 
 MANIFEST_DIR = ROOT_DIR / "manifests"
@@ -102,7 +105,6 @@ VALID_RUN_LABELS = ("sample", "test100", "full")
 # depth_sign_raw IN ('all_zero', 'no_depth_values') have no usable
 # bathymetry depth and must be skipped at standardization /
 # point-check stage.
-ALLOWED_DEPTH_SIGN_RAW = ("mostly_positive", "mostly_negative")
 
 # For M.rar streaming (one combined parquet input, ~113M rows).
 MRAR_BATCH_SIZE = 500_000
@@ -156,217 +158,6 @@ def get_output_paths(run_label: str) -> dict[str, Path]:
 # ---------------------------------------------------------------------------
 # Entry-manifest construction (Part 1)
 # ---------------------------------------------------------------------------
-def repo_relative(path_or_str: object) -> Optional[str]:
-    """Convert a possibly dataset-root-relative or absolute path to
-    repo-root-relative (prefix `ncei/`).
-    """
-    if path_or_str is None:
-        return None
-    if isinstance(path_or_str, float) and np.isnan(path_or_str):
-        return None
-    s = str(path_or_str)
-    if not s or s.lower() == "nan":
-        return None
-    p = Path(s)
-    if p.is_absolute():
-        try:
-            return str(p.relative_to(REPO_ROOT))
-        except ValueError:
-            return s
-    # Dataset-root-relative path (e.g. "tracklines_nc/64018.nc" or
-    # "derived/singlebeam/points_raw/64018__nc.parquet") → prefix "ncei/".
-    if s.startswith("ncei/"):
-        return s
-    return f"ncei/{s}"
-
-
-def build_entry_rows(
-    trackline_df: pd.DataFrame,
-    nc_sb_df: pd.DataFrame,
-    xyz_df: pd.DataFrame,
-    mrar_audit_df: pd.DataFrame,
-    logger: logging.Logger,
-) -> pd.DataFrame:
-    """Compose the 7,403-row bathymetry entry manifest from upstream sources.
-
-    Counts populated post-point-check are left as <NA>; the caller fills
-    them in after running each entry through the per-point quality check.
-    """
-    # Index upstream per-track manifests by (track_id, source_completeness)
-    # so we can join n_clipped + n_points_out cheaply.
-    nc_sb_idx = nc_sb_df.set_index("track_id")[
-        ["n_points_out", "n_clipped", "output_path"]
-    ]
-    xyz_idx = xyz_df.set_index("track_id")[
-        [
-            "source_completeness",
-            "instrument_class_pred",
-            "n_points_out",
-            "n_clipped",
-            "output_path",
-        ]
-    ]
-
-    rows: list[dict] = []
-
-    # --- ncei_nc rows (1,850 primary + 168 skip) ---------------------------
-    nc_mask = trackline_df["source_type"] == "ncei_nc"
-    for _, t in trackline_df[nc_mask].iterrows():
-        track_id = str(t["track_id"])
-        sc = str(t["source_completeness"])
-        instr_pred = str(t["instrument_class_pred"])
-        has_depth = bool(t["has_depth"])
-        depth_sign = str(t["depth_sign_raw"])
-
-        usable = (
-            has_depth
-            and depth_sign in ALLOWED_DEPTH_SIGN_RAW
-        )
-
-        if usable:
-            # Primary (nc-sb has highest priority; nc-mb does not exist in the
-            # nc archive per upstream classifier, but defensive: keep
-            # instrument_class_pred verbatim).
-            n_points_in = (
-                int(nc_sb_idx.loc[track_id, "n_points_out"])
-                if track_id in nc_sb_idx.index
-                else None
-            )
-            n_clipped = (
-                int(nc_sb_idx.loc[track_id, "n_clipped"])
-                if track_id in nc_sb_idx.index
-                else 0
-            )
-            output_rel = (
-                str(nc_sb_idx.loc[track_id, "output_path"])
-                if track_id in nc_sb_idx.index
-                else None
-            )
-            row = {
-                "track_id": track_id,
-                "source_type": "ncei_nc",
-                "source_completeness": sc,
-                "input_path": repo_relative(output_rel),
-                "instrument_class_pred": instr_pred,
-                "bathymetry_eligible": True,
-                "source_priority": "primary",
-                "use_for_primary_bathymetry": True,
-                "use_for_supplementary_bathymetry": False,
-                "skip_reason": None,
-                "depth_anomaly_flag": bool(n_clipped > 0),
-                "n_points_in": n_points_in,
-                "output_path_planned": str(
-                    (DERIVED_SB_CHK / f"{track_id}__nc.parquet").relative_to(REPO_ROOT)
-                ),
-            }
-        else:
-            row = {
-                "track_id": track_id,
-                "source_type": "ncei_nc",
-                "source_completeness": sc,
-                "input_path": None,  # not standardized (skipped upstream)
-                "instrument_class_pred": instr_pred,
-                "bathymetry_eligible": False,
-                "source_priority": "skip",
-                "use_for_primary_bathymetry": False,
-                "use_for_supplementary_bathymetry": False,
-                "skip_reason": "no_usable_depth",
-                "depth_anomaly_flag": False,
-                "n_points_in": None,
-                "output_path_planned": None,
-            }
-        rows.append(row)
-
-    # --- ncei_xyz rows (1,850 supplementary + 3,532 primary) ---------------
-    xyz_mask = trackline_df["source_type"] == "ncei_xyz"
-    for _, t in trackline_df[xyz_mask].iterrows():
-        track_id = str(t["track_id"])
-        sc = str(t["source_completeness"])
-        instr_pred = str(t["instrument_class_pred"])
-
-        # Per-track xyz manifest may have richer info for n_clipped /
-        # output_path; tolerate absence (e.g. partial sample runs upstream).
-        if track_id in xyz_idx.index:
-            n_points_in = int(xyz_idx.loc[track_id, "n_points_out"])
-            n_clipped = int(xyz_idx.loc[track_id, "n_clipped"])
-            output_rel_input = str(xyz_idx.loc[track_id, "output_path"])
-        else:
-            n_points_in = None
-            n_clipped = 0
-            output_rel_input = None
-
-        if sc == "nc_xyz_intersect":
-            # Per PRD Finding 2026-05-19c: xyz intersect → supplementary,
-            # nc primary takes precedence.
-            row = {
-                "track_id": track_id,
-                "source_type": "ncei_xyz",
-                "source_completeness": sc,
-                "input_path": repo_relative(output_rel_input),
-                "instrument_class_pred": instr_pred,
-                "bathymetry_eligible": True,
-                "source_priority": "supplementary",
-                "use_for_primary_bathymetry": False,
-                "use_for_supplementary_bathymetry": True,
-                "skip_reason": None,
-                "depth_anomaly_flag": bool(n_clipped > 0),
-                "n_points_in": n_points_in,
-                "output_path_planned": None,  # supplementary not point-checked
-            }
-        else:  # xyz_only — primary, route by instrument_class_pred
-            if instr_pred == "multibeam":
-                planned = DERIVED_MB_CHK / f"{track_id}__xyz.parquet"
-            else:
-                planned = DERIVED_SB_CHK / f"{track_id}__xyz.parquet"
-            row = {
-                "track_id": track_id,
-                "source_type": "ncei_xyz",
-                "source_completeness": sc,
-                "input_path": repo_relative(output_rel_input),
-                "instrument_class_pred": instr_pred,
-                "bathymetry_eligible": True,
-                "source_priority": "primary",
-                "use_for_primary_bathymetry": True,
-                "use_for_supplementary_bathymetry": False,
-                "skip_reason": None,
-                "depth_anomaly_flag": bool(n_clipped > 0),
-                "n_points_in": n_points_in,
-                "output_path_planned": str(planned.relative_to(REPO_ROOT)),
-            }
-        rows.append(row)
-
-    # --- M.rar regional rows (3 quadrants) ---------------------------------
-    # Pull per-quadrant counts from the cleaning_audit parquet (excluding
-    # the synthetic TOTALS row).
-    quad_audit = mrar_audit_df[mrar_audit_df["quadrant"] != "TOTALS"].copy()
-    combined_output = DERIVED_REG_CHK / "bathymetry_points.parquet"
-    for _, q in quad_audit.iterrows():
-        track_id = f"mrar_{q['quadrant']}"
-        n_points_in = int(q["rows_bathymetry"])
-        row = {
-            "track_id": track_id,
-            "source_type": "mrar_zhoushuai",
-            "source_completeness": "mrar_regional",
-            "input_path": str(MRAR_BATHY_PQ.relative_to(REPO_ROOT)),
-            "instrument_class_pred": "multibeam",
-            "bathymetry_eligible": True,
-            "source_priority": "regional",
-            "use_for_primary_bathymetry": False,
-            "use_for_supplementary_bathymetry": False,
-            "skip_reason": None,
-            "depth_anomaly_flag": False,  # PR-F already cleaned sentinels
-            "n_points_in": n_points_in,
-            "output_path_planned": str(combined_output.relative_to(REPO_ROOT)),
-        }
-        rows.append(row)
-
-    df = pd.DataFrame(rows)
-    logger.info("Built entry manifest: %d rows", len(df))
-
-    # Sanity-check the expected breakdown.
-    by_prio = df["source_priority"].value_counts().to_dict()
-    logger.info("Priority breakdown: %s", by_prio)
-    return df
 
 
 # ---------------------------------------------------------------------------
@@ -610,267 +401,6 @@ def select_workload(
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def markdown_table(df: pd.DataFrame, max_rows: int = 20) -> list[str]:
-    if df is None or len(df) == 0:
-        return ["_None_", ""]
-    preview = df.head(max_rows).copy()
-    cols = list(preview.columns)
-    lines = [
-        "| " + " | ".join(cols) + " |",
-        "| " + " | ".join(["---"] * len(cols)) + " |",
-    ]
-    for _, row in preview.iterrows():
-        vals = []
-        for col in cols:
-            val = row[col]
-            if isinstance(val, float):
-                vals.append(f"{val:.3f}" if np.isfinite(val) else "")
-            elif pd.isna(val):
-                vals.append("")
-            else:
-                vals.append(str(val))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return lines
-
-
-def make_report(
-    entry_df: pd.DataFrame,
-    run_label: str,
-    elapsed_s: float,
-    n_processed: int,
-    n_errors: int,
-    paths: dict[str, Path],
-) -> str:
-    lines: list[str] = []
-    lines.append("# NCEI Step 03A — Point Quality Check Report")
-    lines.append("")
-    lines.append(f"Generated: {datetime.now(timezone.utc).isoformat()}")
-    lines.append(f"Run label: `{run_label}`")
-    lines.append(f"Check version: `{CHECK_VERSION}`")
-    lines.append(f"Elapsed: {elapsed_s:.1f}s")
-    lines.append(f"Entries in manifest: {len(entry_df):,}")
-    lines.append(f"Entries point-checked this run: {n_processed:,}")
-    lines.append(f"Errors: {n_errors:,}")
-    lines.append("")
-
-    # ------- Section 2: entry manifest rollup -----------
-    lines.append("## 2. Entry manifest rollup")
-    lines.append("")
-    lines.append("### By source_priority")
-    lines.append("")
-    prio = entry_df.groupby("source_priority", dropna=False).size().reset_index(
-        name="entries"
-    )
-    lines.extend(markdown_table(prio))
-
-    lines.append("### By source_type")
-    lines.append("")
-    st = entry_df.groupby("source_type", dropna=False).size().reset_index(name="entries")
-    lines.extend(markdown_table(st))
-
-    lines.append("### By source_completeness")
-    lines.append("")
-    sc = entry_df.groupby("source_completeness", dropna=False).size().reset_index(
-        name="entries"
-    )
-    lines.extend(markdown_table(sc))
-
-    lines.append("### By instrument_class_pred")
-    lines.append("")
-    icp = entry_df.groupby("instrument_class_pred", dropna=False).size().reset_index(
-        name="entries"
-    )
-    lines.extend(markdown_table(icp))
-
-    lines.append("### By skip_reason")
-    lines.append("")
-    sr = (
-        entry_df[entry_df["source_priority"] == "skip"]
-        .groupby("skip_reason", dropna=False)
-        .size()
-        .reset_index(name="entries")
-    )
-    lines.extend(markdown_table(sr))
-
-    # ------- Section 3: point check rollup --------
-    lines.append("## 3. Point check rollup (primary + regional)")
-    lines.append("")
-    work = entry_df[entry_df["source_priority"].isin(["primary", "regional"])].copy()
-    # Only roll up across entries that were actually point-checked this run
-    # (n_points_pass populated). In sample / test100 mode this excludes
-    # entries whose n_points_in is filled from upstream manifests but were
-    # never processed — preventing a misleading "full corpus denominator +
-    # partial-run numerator" pass-rate.
-    if "n_points_pass" in work.columns:
-        processed = work[work["n_points_pass"].notna()]
-    else:
-        processed = work.iloc[0:0]
-    rollup_cols = [
-        "n_points_in",
-        "n_invalid_lon",
-        "n_invalid_lat",
-        "n_invalid_depth_pos",
-        "n_invalid_depth_max",
-        "n_missing_core",
-        "n_points_pass",
-    ]
-    total = {}
-    for c in rollup_cols:
-        if c in processed.columns:
-            total[c] = int(
-                pd.to_numeric(processed[c], errors="coerce").fillna(0).sum()
-            )
-        else:
-            total[c] = 0
-    pass_pct = (
-        100.0 * total["n_points_pass"] / total["n_points_in"]
-        if total["n_points_in"]
-        else 0.0
-    )
-    summary_row = pd.DataFrame(
-        [
-            {
-                "total_points_read": total["n_points_in"],
-                "total_invalid_lon": total["n_invalid_lon"],
-                "total_invalid_lat": total["n_invalid_lat"],
-                "total_invalid_depth_pos": total["n_invalid_depth_pos"],
-                "total_invalid_depth_max": total["n_invalid_depth_max"],
-                "total_missing_core": total["n_missing_core"],
-                "total_pass": total["n_points_pass"],
-                "pass_rate_pct": round(pass_pct, 4),
-            }
-        ]
-    )
-    lines.extend(markdown_table(summary_row))
-
-    # ------- Section 4: top tracks with most failed-check points -------
-    lines.append("## 4. Top tracks with most failed-check points (per priority bucket)")
-    lines.append("")
-    # Same filter as Section 3: only rank entries actually processed this
-    # run. Otherwise sample/test100 reports rank unprocessed entries first
-    # (their `n_points_pass` is NA→0, so n_failed == n_points_in).
-    if "n_points_in" in work.columns and len(processed):
-        ranked = processed.copy()
-        ranked["n_failed"] = (
-            pd.to_numeric(ranked["n_points_in"], errors="coerce").fillna(0).astype(int)
-            - pd.to_numeric(ranked["n_points_pass"], errors="coerce").fillna(0).astype(int)
-        )
-        for bucket in ("primary", "regional"):
-            sub = ranked[ranked["source_priority"] == bucket].sort_values(
-                "n_failed", ascending=False
-            )
-            if len(sub) == 0:
-                continue
-            lines.append(f"### {bucket}")
-            lines.append("")
-            preview = sub[
-                ["track_id", "source_type", "n_points_in", "n_points_pass", "n_failed"]
-            ].head(20)
-            lines.extend(markdown_table(preview))
-
-    # ------- Section 5: depth anomaly flag tracks ---------
-    lines.append("## 5. Depth anomaly tracks (depth_anomaly_flag = True)")
-    lines.append("")
-    anom = entry_df[entry_df["depth_anomaly_flag"]].copy()
-    lines.append(f"Total flagged: {len(anom):,}")
-    lines.append("")
-    if len(anom):
-        preview = anom[
-            [
-                "track_id",
-                "source_type",
-                "source_priority",
-                "instrument_class_pred",
-                "depth_anomaly_flag",
-            ]
-        ].head(30)
-        lines.extend(markdown_table(preview))
-
-    # ------- Section 6: acceptance checks -----------
-    lines.append("## 6. Acceptance checks")
-    lines.append("")
-
-    primary_intersect_count = int(
-        (
-            (entry_df["source_priority"] == "primary")
-            & (entry_df["source_type"] == "ncei_xyz")
-            & (entry_df["source_completeness"] == "nc_xyz_intersect")
-        ).sum()
-    )
-    supplementary_count = int(
-        (entry_df["source_priority"] == "supplementary").sum()
-    )
-    xyz_only_primary = int(
-        (
-            (entry_df["source_priority"] == "primary")
-            & (entry_df["source_completeness"] == "xyz_only")
-        ).sum()
-    )
-    nc_only_skip = int(
-        (
-            (entry_df["source_priority"] == "skip")
-            & (entry_df["skip_reason"] == "no_usable_depth")
-        ).sum()
-    )
-
-    ac_rows = [
-        {
-            "check": "primary xyz with completeness=nc_xyz_intersect (must be 0)",
-            "observed": primary_intersect_count,
-            "expected": 0,
-            "ok": primary_intersect_count == 0,
-        },
-        {
-            "check": "supplementary count (must be 1,850)",
-            "observed": supplementary_count,
-            "expected": EXPECTED_SUPPLEMENTARY_COUNT,
-            "ok": supplementary_count == EXPECTED_SUPPLEMENTARY_COUNT,
-        },
-        {
-            "check": "primary with completeness=xyz_only (must be 3,532)",
-            "observed": xyz_only_primary,
-            "expected": 3_532,
-            "ok": xyz_only_primary == 3_532,
-        },
-        {
-            "check": "skip with skip_reason='no_usable_depth' (must be 168)",
-            "observed": nc_only_skip,
-            "expected": EXPECTED_SKIP_COUNT,
-            "ok": nc_only_skip == EXPECTED_SKIP_COUNT,
-        },
-    ]
-    lines.extend(markdown_table(pd.DataFrame(ac_rows)))
-
-    # ------- Section 7: path table -----------
-    lines.append("## 7. Output paths")
-    lines.append("")
-    path_rows = [
-        {
-            "kind": "bathymetry entry manifest (parquet)",
-            "path": str(paths["entry_pq"].relative_to(REPO_ROOT)),
-        },
-        {
-            "kind": "bathymetry entry manifest (tsv)",
-            "path": str(paths["entry_tsv"].relative_to(REPO_ROOT)),
-        },
-        {"kind": "report (this file)", "path": str(paths["report_md"].relative_to(REPO_ROOT))},
-        {
-            "kind": "primary sb points_checked dir",
-            "path": str(DERIVED_SB_CHK.relative_to(REPO_ROOT)),
-        },
-        {
-            "kind": "primary mb points_checked dir",
-            "path": str(DERIVED_MB_CHK.relative_to(REPO_ROOT)),
-        },
-        {
-            "kind": "regional M.rar points_checked dir",
-            "path": str(DERIVED_REG_CHK.relative_to(REPO_ROOT)),
-        },
-    ]
-    lines.extend(markdown_table(pd.DataFrame(path_rows)))
-
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -968,6 +498,10 @@ def main(argv: list[str] | None = None) -> int:
         xyz_df=xyz_df,
         mrar_audit_df=mrar_audit_df,
         logger=logger,
+        checked_singlebeam=DERIVED_SB_CHK,
+        checked_multibeam=DERIVED_MB_CHK,
+        checked_mrar=DERIVED_REG_CHK,
+        mrar_points=MRAR_BATHY_PQ,
     )
 
     if args.estimate_only:
@@ -1145,6 +679,7 @@ def main(argv: list[str] | None = None) -> int:
             n_processed=n_processed,
             n_errors=len(errors),
             paths=paths,
+            derived_mb_chk=DERIVED_MB_CHK, derived_reg_chk=DERIVED_REG_CHK, derived_sb_chk=DERIVED_SB_CHK, expected_skip_count=EXPECTED_SKIP_COUNT, expected_supplementary_count=EXPECTED_SUPPLEMENTARY_COUNT, repo_root=REPO_ROOT,
         ),
         paths["report_md"],
     )

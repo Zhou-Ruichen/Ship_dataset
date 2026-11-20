@@ -8,9 +8,7 @@ wins wherever present; non-rejected final singlebeam fills other cells.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +21,7 @@ import pyarrow.dataset as ds
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 from _common.file_io import atomic_write_text
+from _common.io_manifest import sha256_file, write_product_manifest
 NCEI_ROOT = REPO_ROOT / "ncei"
 MB_PATH = NCEI_ROOT / "derived/validation_cells_1min/strict_primary_multibeam_cells.parquet"
 SB_ROOT = NCEI_ROOT / "derived/singlebeam/file_cells_1min_final_r2"
@@ -35,14 +34,6 @@ OUTPUT_COLUMNS = [
     "cell_id", "lon_bin", "lat_bin", "lon_center", "lat_center", "depth_m",
     "source_layer", "sb_median_depth_m", "n_tracks_sb", "round",
 ]
-
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def load_inputs() -> tuple[pd.DataFrame, pd.DataFrame, list[Path]]:
@@ -216,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         "created_by": f"{sys.executable} -m ncei.trackline global-grid",
         "source_paths": [str(MB_PATH), str(SB_ROOT)],
         "input_file_counts": {"strict_multibeam": 1, "singlebeam_final": len(sb_files)},
-        "input_sha256": {str(path): sha256(path) for path in input_files},
+        "input_sha256": {str(path): sha256_file(path) for path in input_files},
         "merge_rule": "strict multibeam wins; otherwise median non-reject final SB track cells; overlap SB median retained diagnostically; regional_mrar excluded",
         "columns": OUTPUT_COLUMNS, "partitioning": "hive lat_band_10deg", "depth_unit": "m, positive down",
         "counts": {
@@ -232,6 +223,6 @@ def main(argv: list[str] | None = None) -> int:
         "gebco": "not used", "regional_mrar": "excluded",
     }
     append_report(manifest)
-    atomic_write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", MANIFEST_PATH)
+    write_product_manifest(MANIFEST_PATH, manifest, ensure_ascii=False)
     print(json.dumps(manifest["counts"], sort_keys=True))
     return 0
