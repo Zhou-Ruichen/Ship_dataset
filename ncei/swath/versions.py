@@ -18,6 +18,7 @@ from .sources import MB_SUFFIX, RAW_SUFFIXES, Source
 PING_TOLERANCE_US = 1_000
 SONAR_DIRECTORY = re.compile(r"(.+)_(raw|processed)_(em\d+)((?:_[a-z0-9]+)*)")
 SONAR_MODEL_DIRECTORY = re.compile(r"(?:em|reson|seabat|seabeam)[-_]?\d+[a-z0-9]*")
+EX_EM304_LINE = re.compile(r"(\d{4}_\d{8}_\d{6})(?:_ex\d{4}_mb)?(?:_em304)?")
 PROCESSED = re.compile(r"(?:^|[_.-])processed(?:$|[_.-])")
 PROCESSED_SUFFIX = re.compile(r"(?<=\d)p+$|(?<=shipname)p+$|(?<=\.all)p+$|(?<=\.rec)p+$")
 ROLES = ("raw", "processing_format", "processed_gsf", "edited", "conversion", "processed_evidence")
@@ -57,13 +58,19 @@ def describe(source: Source, *, sibling_names: set[str] = frozenset()) -> Versio
     stem = stem.removesuffix("_raw").removeprefix("processed_").removesuffix("_processed")
     line = (*parents, stem)
     group = ("line", *line)
+    model = None
     if parents and SONAR_MODEL_DIRECTORY.fullmatch(parents[-1]):
         group = ("sonar_directory", *parents)
+        model = parents[-1]
     elif len(parents) >= 2 and (match := SONAR_DIRECTORY.fullmatch(parents[-1])):
         prefix, role, model, qualifiers = match.groups()
         if parents[-2] == ("level_00" if role == "raw" else "level_01"):
-            qualifiers = re.sub(r"_(?:oet|inkfish)$", "", qualifiers)
+            qualifiers = re.sub(r"_(?:oer|oet|inkfish)$", "", qualifiers)
             group = ("sonar", *parents[:-2], prefix, model, qualifiers)
+    if (model == "em304" and group[0] != "line" and source.mb_format in {121, 261}
+            and re.fullmatch(r"EX\d{4}", source.cruise)
+            and (match := EX_EM304_LINE.fullmatch(stem))):
+        line = (*group, match[1])
     if edit_count:
         return Version(group, "edited", (3, edit_count, int(source.mb_format == 43)), line)
     if source.mb_format == 121 and ("level_01" in parents or any(PROCESSED.search(part) for part in (*parents, name))):

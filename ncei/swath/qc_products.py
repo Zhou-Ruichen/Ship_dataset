@@ -13,13 +13,14 @@ from _common.cell_tiers import classify_tiers
 from _common.cells import cell_centers, cell_id_from_bins, decode_cell_key, encode_cell_key
 from _common.file_io import atomic_write_parquet
 
-from .aggregation import PING_TIME_COLUMNS
+from .aggregation import MBLIST_CRASH_FLAG, PING_TIME_COLUMNS
 
 DATUM_FIELDS = {
     "has_unknown_tidal_datum": "unknown",
     "has_missing_tidal_datum": "missing_tidal_datum",
     "has_missing_processing_metadata": "missing_processing_metadata",
 }
+GRID_FLAGS = (*DATUM_FIELDS, MBLIST_CRASH_FLAG)
 JAMSTEC_REFERENCE = Path(
     "jamstec/multibeam/derived/validation_cells_1min/primary_ship_validation_cells_1min.parquet"
 )
@@ -60,7 +61,8 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
                 schema = set(parquet.schema.names)
                 time_cols = PING_TIME_COLUMNS if file_cells and set(PING_TIME_COLUMNS) <= schema else []
                 spread_cols = ["iqr_depth_m"] if include_cell_iqr and "iqr_depth_m" in schema else []
-                frame = parquet.read(columns=[*required, *time_cols, *spread_cols]).to_pandas()
+                flags = [MBLIST_CRASH_FLAG] if MBLIST_CRASH_FLAG in schema else []
+                frame = parquet.read(columns=[*required, *time_cols, *spread_cols, *flags]).to_pandas()
             keys = cell_keys(frame)
             physical = np.isfinite(frame.median_depth_m) & frame.median_depth_m.gt(0) & frame.n_points_pass.gt(0)
             bins = frame.lon_bin.between(0, 21_599) & frame.lat_bin.between(0, 10_800)
@@ -82,14 +84,15 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
                 if spread_cols and not (iqr.isna() | (np.isfinite(iqr) & iqr.ge(0))).all():
                     raise ValueError(f"Expected finite nonnegative cell IQR in {path}")
                 product["iqr_depth_m"] = iqr
-            units.append((source.stem if not file_cells else source.name, path.stem, str(path.relative_to(root))))
+            units.append((source.stem if not file_cells else source.name, path.stem, str(path.relative_to(root)),
+                          bool(flags and frame[MBLIST_CRASH_FLAG].any())))
             parts.append(product)
         if parts:
             cruises.append(pd.concat(parts, ignore_index=True))
             cruise_names.append(source.name if file_cells else source.stem)
     if not cruises:
         raise ValueError(f"No nonempty cell products in {directory}")
-    metadata = pd.DataFrame(units, columns=["cruise_id", "unit_id", "source_cell_path"])
+    metadata = pd.DataFrame(units, columns=["cruise_id", "unit_id", "source_cell_path", MBLIST_CRASH_FLAG])
     metadata.index.name = "unit"
     return pd.concat(cruises, ignore_index=True), metadata, pd.Index(cruise_names)
 
@@ -156,13 +159,13 @@ def name_units(frame: pd.DataFrame, units: pd.DataFrame, *, cell_id: bool = Fals
 
 def grid_statistics(cells: pd.DataFrame, group_cols: list[str], *, file_cells: bool) -> pd.DataFrame:
     if len(group_cols) > 1 and not file_cells:
-        return cells[group_cols + ["depth_m", "n_points", *DATUM_FIELDS]].rename(
+        return cells[group_cols + ["depth_m", "n_points", *GRID_FLAGS]].rename(
             columns={"depth_m": "median_depth_m", "n_points": "n_points_total"}
         ).assign(n_cruises=1)
     if cells.empty:
         spread = (["n_file_cells", "iqr_depth_between_file_cells_m", "range_depth_file_cell_m"] if file_cells else
                   ["iqr_depth_between_cruise_cells_m", "range_depth_cruise_cell_m"])
-        return cells[group_cols + ["depth_m", "n_points", *DATUM_FIELDS]].rename(
+        return cells[group_cols + ["depth_m", "n_points", *GRID_FLAGS]].rename(
             columns={"depth_m": "median_depth_m", "n_points": "n_points_total"}
         ).assign(n_cruises=0, **dict.fromkeys(spread, np.nan))
     result = merge_cells(
@@ -171,7 +174,7 @@ def grid_statistics(cells: pd.DataFrame, group_cols: list[str], *, file_cells: b
         extra_aggs={
             "n_points_total": ("n_points", "sum"),
             "min_m": ("depth_m", "min"), "max_m": ("depth_m", "max"),
-            **{column: (column, "any") for column in DATUM_FIELDS},
+            **{column: (column, "any") for column in GRID_FLAGS},
         },
     ).rename(columns={"median": "median_depth_m"})
     if file_cells:
@@ -208,6 +211,9 @@ def write_grids(cells: pd.DataFrame, units: pd.DataFrame, cruise_names: pd.Index
     retained = cells[["unit", "cruise", "cell", "depth_m", "n_points"]].copy()
     for column in DATUM_FIELDS:
         retained[column] = units[column].to_numpy()[retained.unit]
+    retained[MBLIST_CRASH_FLAG] = (
+        units[MBLIST_CRASH_FLAG].to_numpy()[retained.unit] if MBLIST_CRASH_FLAG in units else False
+    )
     cruise = grid_statistics(retained, ["cruise", "cell"], file_cells=file_cells)
     for code, group in cruise.groupby("cruise", sort=False):
         grid = grid_attributes(group.drop(columns="cruise").reset_index(drop=True), config, file_cells=file_cells)

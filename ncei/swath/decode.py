@@ -30,11 +30,23 @@ class GzipCorruptionError(RuntimeError):
     """A gzip stream could not be decompressed because its data are invalid."""
 
 
+class MblistCrashError(RuntimeError):
+    def __init__(self, returncode: int, detail: str):
+        super().__init__(returncode, detail)
+        self.returncode = returncode
+
+    def __str__(self) -> str:
+        return self.args[1]
+
+
 def run_listing(argv: list[str], **kwargs) -> None:
     """Include MB-System diagnostics in the per-source failure record."""
     result = subprocess.run(argv, stderr=subprocess.PIPE, check=False, **kwargs)
     if result.returncode:
-        raise RuntimeError(f"{argv}: exit {result.returncode}\n{result.stderr.decode(errors='replace')}")
+        detail = f"{argv}: exit {result.returncode}\n{result.stderr.decode(errors='replace')}"
+        if Path(argv[0]).name == "mblist" and result.returncode in {-11, -6}:
+            raise MblistCrashError(result.returncode, detail)
+        raise RuntimeError(detail)
 
 
 def xtf_navigation_units(path: Path) -> int:

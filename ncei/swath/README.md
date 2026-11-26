@@ -121,7 +121,10 @@ product directly.
   `level_01/<cruise>_PROCESSED_<sonar>_{OET,INKFISH}` identify the
   same sonar when the prefix, sonar model and any other qualifiers agree.
   NA176 pairs EM302 `.all` with OET `.gsf`; DG2301_Leg4 pairs EM124
-  `.kmall` with INKFISH `.gsf`. A model-specific directory such as `em120`
+  `.kmall` with INKFISH `.gsf`; EX EM304 `.kmall` and OER `.gsf` use
+  the archived line number and start time within that sonar identity,
+  independent of the `_EM304` suffix or the cruise tag in the filename.
+  A model-specific directory such as `em120`
   or `reson8101` also identifies the sonar for the files within that
   directory. Compare different line names only within these established
   identities, using one-to-one UTC ping matches within 1 ms, preferring
@@ -213,10 +216,16 @@ under `<output-root>/_tmp/<cruise>/` and are removed after the checkpoint.
 Formats with adopted pings contribute to L2 source labels such as
 `ncei_mb41_mb58` and `mb41_mb58`.
 Unsupported files remain listed and the supported files can produce L2.
-A supported decoding failure sets cruise status `failed`, produces no L2, and
-the batch proceeds to the next cruise. Exceptions and their tracebacks are
-retained in `files.parquet`. A cruise with no sources or only unsupported
-sources has status `no_usable_files`.
+For MB56, MB58 and MB121, an `mblist` exit of −11 or −6 sets file status
+`mblist_crash`; the return code and diagnostics are written to
+`mblist_returncode` and `error_detail` in `files.parquet`. No soundings or
+version coverage from that file are used. The cruise can complete if other
+files contribute soundings, with `n_mblist_crash` reported in `cruises.parquet`.
+A cruise with crashes and no contributing soundings stays `failed`.
+Other supported-file decoding failures still block L2. Use
+`--no-isolate-mblist-crashes` for the former cruise-failure policy; the
+invocation records which policy was used. A cruise with no sources or
+only unsupported sources has status `no_usable_files`.
 
 When gzip reports corrupt compressed data, the file's SHA-256 and byte size
 are compared with its successful platform-tree download record. If both
@@ -242,6 +251,11 @@ The original gzip error remains in `error_detail`. Cruise summaries record
 | `census.parquet` | Cruise/format file counts, bytes, supported status, unsupported reason and format correction |
 | `coverage_vs_strict_primary.parquet` | Global and six-region unique-cell coverage against the strict layer |
 | `_completed/<cruise>` | Completed cruise marker used by `--resume` |
+
+File and cruise cells from a cruise with an isolated decoder crash carry
+`has_mblist_crash=True`. This is cruise-level provenance, not a per-cell
+estimate of missing coverage. An absent flag in older grid files is read
+as false by `qc`.
 
 `cruises.parquet` includes `formats`, per-format file and beam counts in
 `format_counts`, each format's merged `intervals_us`, and pairwise
@@ -358,6 +372,9 @@ output assigns C and sets `tier_file_evidence_available=False`.
 Grids flag depths ≤200 m and contributions with `TIDAL_DATUM=UNKNOWN` or
 missing datum/processing metadata as having unharmonized vertical datum.
 Gridding applies no vertical datum conversion.
+QC propagates `has_mblist_crash` from the actual input grids to unit actions
+and retained grids. A combined cell is flagged when any retained contributor
+carries the flag. The flag does not change residual thresholds or tiers.
 
 ## Recreate checked soundings on demand
 

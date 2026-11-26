@@ -158,7 +158,8 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         })
         self.assertEqual(qc_products.tidal_datum(["TIDAL_DATUM=UNKNOWN"]), ("UNKNOWN", "unknown"))
         units = pd.DataFrame({"has_unknown_tidal_datum": [False, True, False, False],
-                              "has_missing_tidal_datum": False, "has_missing_processing_metadata": False})
+                              "has_missing_tidal_datum": False, "has_missing_processing_metadata": False,
+                              "has_mblist_crash": [True, True, True, False]})
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             qc_products.write_grids(cells, units, pd.Index(["first", "second"]), root, self.config,
@@ -171,6 +172,9 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         self.assertEqual(combined.loc[21, "quality_tier"], "B_tier")
         self.assertTrue(combined.loc[20, "vertical_datum_unharmonized"])
         self.assertTrue(combined.loc[21, "vertical_datum_unharmonized"])
+        self.assertTrue(first.has_mblist_crash)
+        self.assertTrue(combined.loc[20, "has_mblist_crash"])
+        self.assertFalse(combined.loc[21, "has_mblist_crash"])
 
     def test_file_cli_retains_review_unit_and_removes_its_inconsistent_segment(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -184,8 +188,11 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
             ):
                 destination = inputs / "file_cells_1min" / cruise / f"{filekey}.parquet"
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                grid.assign(median_depth_m=depth, n_points_pass=40, ping_time_start_us=times,
-                            ping_time_end_us=times).to_parquet(destination, index=False)
+                product = grid.assign(median_depth_m=depth, n_points_pass=40, ping_time_start_us=times,
+                                      ping_time_end_us=times)
+                if cruise == "target":
+                    product = product.assign(has_mblist_crash=True)
+                product.to_parquet(destination, index=False)
             reference = root / qc_products.JAMSTEC_REFERENCE
             reference.parent.mkdir(parents=True)
             grid.assign(ship_depth_m=101.0).to_parquet(reference, index=False)
@@ -204,6 +211,9 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
             self.assertEqual(len(target), 22)
             self.assertEqual(len(combined), 25)
             self.assertTrue(combined.quality_tier.eq("A_tier").all())
+            self.assertTrue(actions.loc["segment", "has_mblist_crash"])
+            self.assertTrue(target.has_mblist_crash.all())
+            self.assertEqual(int(combined.has_mblist_crash.sum()), 22)
 
 
 if __name__ == "__main__":

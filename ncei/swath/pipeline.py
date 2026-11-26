@@ -25,7 +25,7 @@ from ncei.trackline.file_cells import AGGREGATION_VERSION
 
 from . import exclusions
 from .aggregation import aggregate_cruise, aggregate_file
-from .decode import ENVIRONMENT_RELATIVE, GzipCorruptionError, decode, partial_xtf_listing
+from .decode import ENVIRONMENT_RELATIVE, GzipCorruptionError, MblistCrashError, decode, partial_xtf_listing
 from .quality import SPEED_FIELDS, QualityOptions, apply_edits, archive_esf, clean_source, navigation_speed, read_esf
 from .selection import BOUNDS, COUNTS, DEPTH_COUNTS, SELECTION_RULE, STAGE_COUNTS, depth_counts, depth_sign, grid_candidates
 from .source_summary import source_summary
@@ -69,19 +69,22 @@ def gzip_source_integrity(source: Source, ledger: Path) -> dict:
     }
 
 
-def scan_file(job: tuple[Source, bool], *, temp: Path, environment: Path) -> tuple[str, Scan | str]:
+def scan_file(job: tuple[Source, bool], *, temp: Path, environment: Path) -> tuple[str, Scan | str | MblistCrashError]:
     """Read ping times for version selection; `temp` holds only transient decode files."""
     source, compare = job
     try:
         result = scan_version(source, temp=temp, environment=environment, compare_flags=compare)
+    except MblistCrashError as error:
+        result = error
     except (ValueError, OSError, RuntimeError) as error:
         result = "".join(traceback.format_exception(error))
     return source.filekey, result
 
 
-def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], *,
+def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | MblistCrashError | None], *,
                  temp: Path, invalid_pings: dict, environment: Path, ledger: Path = LEDGER,
                  options: QualityOptions = QualityOptions(), scratch: Path | None = None,
+                 isolate_mblist_crashes: bool = True,
                  ) -> dict:
     """Decode and select one source; transient decode files go to `scratch`, shards to `temp`."""
     scratch = scratch or temp
@@ -93,7 +96,7 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], 
         "relpath": str(source.relpath), "source_path": str(source.path), "mb_format": source.mb_format,
         "format_note": source.format_note, "raw_bytes": source.bytes,
         "format_correction": source.format_note if source.format_note.startswith("SeaBeam SB2100RW record label") else None,
-        "status": "unsupported", "error_detail": "",
+        "status": "unsupported", "error_detail": "", "mblist_returncode": None,
         "ping_time_start_us": None, "ping_time_end_us": None,
         "n_source_pings": 0, "n_invalid_navigation_pings": 0,
         "version_role": role, "n_version_replaced_pings": 0, "n_version_adopted_pings": 0, "n_duplicate_pings": 0,
@@ -110,6 +113,8 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], 
               **{sign: dict.fromkeys(STAGE_COUNTS, 0) for sign in ("positive", "negative")}}
     if source.supported:
         try:
+            if isinstance(scan, MblistCrashError):
+                raise scan
             beams = decode(source, scratch, environment, retain_navigation=True)
             navigation = beams.attrs.pop("navigation")
             row.update(beams.attrs)
@@ -149,6 +154,10 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], 
                 row["sign_depth_counts"] = depth_counts(beams.depth_raw.to_numpy()[~replaced])
         except GzipCorruptionError as error:
             row.update(gzip_source_integrity(source, ledger), error_detail="".join(traceback.format_exception(error)))
+        except MblistCrashError as error:
+            isolated = isolate_mblist_crashes and source.mb_format in {56, 58, 121}
+            row.update(status="mblist_crash" if isolated else "failed", mblist_returncode=error.returncode,
+                       error_detail="".join(traceback.format_exception(error)))
         except (ValueError, OSError, RuntimeError) as error:
             row.update(status="failed", error_detail="".join(traceback.format_exception(error)))
         else:
@@ -169,7 +178,7 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | None], 
 def process_cruise(cruise: str, sources: list[Source], output: Path,
                    invalid_pings: dict, workers: int, data_root: Path = ROOT, ledger: Path = LEDGER, *,
                    environment: Path | None = None, options: QualityOptions = QualityOptions(),
-                   scratch_root: Path | None = None) -> tuple[list[dict], dict]:
+                   scratch_root: Path | None = None, isolate_mblist_crashes: bool = True) -> tuple[list[dict], dict]:
     started = time.monotonic()
     temp = output / "_tmp" / cruise
     if temp.exists():
@@ -199,17 +208,40 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         dispatch = pool.map if pool is not None else map
         results = dict(dispatch(scan, jobs))
         scans = {key: value for key, value in results.items() if isinstance(value, Scan)}
-        replaced = select_versions(groups, versions, scans,
-                                    interval_margin_us=round(options.version_interval_margin_seconds * 1e6))
+        original_versions = versions.copy()
         process = partial(process_file, temp=temp, invalid_pings=invalid_pings, environment=environment,
-                          ledger=ledger, options=options, scratch=scratch)
+                          ledger=ledger, options=options, scratch=scratch, isolate_mblist_crashes=isolate_mblist_crashes)
         empty = np.empty(0, dtype=np.int64)
-        file_jobs = [
-            (source, versions[source.filekey].role if source.supported else None, replaced.get(source.filekey, empty),
-             results.get(source.filekey))
-            for source in sources
-        ]
-        rows = list(dispatch(process, file_jobs))
+        rows_by_key = {}
+        pending = sources
+        while pending:
+            for source in pending:
+                key = source.filekey
+                if key in scans:
+                    versions[key] = original_versions[key]
+                    for field in ("version_evidence", "version_pairs"):
+                        scans[key].metadata.pop(field, None)
+            replaced = select_versions(groups, versions, scans,
+                                        interval_margin_us=round(options.version_interval_margin_seconds * 1e6))
+            file_jobs = (
+                (source, versions[source.filekey].role if source.supported else None,
+                 replaced.get(source.filekey, empty), results.get(source.filekey))
+                for source in pending
+            )
+            newly_crashed = set()
+            for row in dispatch(process, file_jobs):
+                key = row["filekey"]
+                rows_by_key[key] = row
+                if row["status"] == "mblist_crash" and key in scans:
+                    del scans[key]
+                    newly_crashed.add(key)
+            groups = [(members, compare) for members, compare in groups
+                      if any(source.filekey in newly_crashed for source in members)]
+            pending = [source for members, _ in groups for source in members
+                       if rows_by_key[source.filekey]["status"] == "ok"]
+            for source in pending:
+                (temp / f"{source.filekey}.parquet").unlink(missing_ok=True)
+        rows = [rows_by_key[source.filekey] for source in sources]
     sign_counts = [row.pop("sign_depth_counts", {}) for row in rows]
     sign_name, sign = depth_sign({name: sum(row.get(name, 0) for row in sign_counts) for name in DEPTH_COUNTS})
     for row in rows:
@@ -227,7 +259,9 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         bounds[name] = (min if "_min" in name else max)(values) if values else None
     ok = [row for row in rows if row["status"] == "ok"]
     n_partial = len(rows) - len(usable_totals)
-    failed = sum(row["status"] in {"failed", "download_mismatch"} for row in rows)
+    blocking_failures = sum(row["status"] in {"failed", "download_mismatch"} for row in rows)
+    n_mblist_crashes = sum(row["status"] == "mblist_crash" for row in rows)
+    failed = blocking_failures > 0 or (n_mblist_crashes > 0 and not counts["n_selected"])
     unsupported = sum(row["status"] == "unsupported" for row in rows)
     formats = sorted({row["mb_format"] for row in ok if row["n_version_adopted_pings"]})
     directories = sorted({source.directory for source in sources})
@@ -238,7 +272,8 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
         **counts, "cruise": cruise, "sign_flip": sign, "mb_formats": formats,
         "mbsystem_version": environment.name,
         "mbsystem_environment": str(environment),
-        "n_files": len(rows), "n_unsupported_files": unsupported, "n_failed_files": failed,
+        "n_files": len(rows), "n_unsupported_files": unsupported,
+        "n_failed_files": blocking_failures + n_mblist_crashes, "n_mblist_crash": n_mblist_crashes,
         "n_partial_files": n_partial,
         "n_source_gzip_corrupt": sum(row["status"] == "source_gzip_corrupt" for row in rows),
         "n_download_mismatch": sum(row["status"] == "download_mismatch" for row in rows),
@@ -254,21 +289,29 @@ def process_cruise(cruise: str, sources: list[Source], output: Path,
     }
     if ok and summary["status"] == "completed":
         shards = [temp / f"{row['filekey']}.parquet" for row in ok if row["n_selected"]]
+        staged_cells = temp / cells.parent.name / cells.name
+        staged_file_cells = temp / file_cells.parent.name
         with pool_context() as pool:
             dispatch = pool.map if pool is not None else map
             if options.file_cells:
                 selected = [row for row in ok if row["n_selected"]]
                 keys = [row["filekey"] for row in selected]
                 n_file_cells = dispatch(aggregate_file, [temp / f"{key}.parquet" for key in keys],
-                                        [file_cells] * len(keys), [cruise] * len(keys), keys,
-                                        [row["mb_format"] for row in selected], [sign] * len(keys))
+                                        [staged_file_cells] * len(keys), [cruise] * len(keys), keys,
+                                        [row["mb_format"] for row in selected], [sign] * len(keys),
+                                        [bool(n_mblist_crashes)] * len(keys))
                 for row, key, n in zip(selected, keys, n_file_cells):
                     row["n_cells"] = n
                     row["file_cells_path"] = str((file_cells / f"{key}.parquet").relative_to(output))
-            result = aggregate_cruise(shards, temp, cells, cruise, formats, sign, counts["n_selected"],
-                                      dispatch=dispatch)
+            result = aggregate_cruise(shards, temp, staged_cells, cruise, formats, sign, counts["n_selected"],
+                                      dispatch=dispatch, has_mblist_crash=bool(n_mblist_crashes))
         if result["n_selected"] != counts["n_selected"]:
             raise ValueError(f"{cruise}: selected-file and aggregated beam counts disagree")
+        cells.parent.mkdir(parents=True, exist_ok=True)
+        staged_cells.replace(cells)
+        if staged_file_cells.exists():
+            file_cells.parent.mkdir(parents=True, exist_ok=True)
+            staged_file_cells.replace(file_cells)
         summary.update(n_cells=result["n_cells"], cells_path=str(cells.relative_to(output)))
     if scratch_root:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -305,9 +348,11 @@ def publish_manifests(output: Path, cruises: list[str] | None = None) -> None:
         if frame.empty and "cruise" not in frame:
             frame["cruise"] = pd.Series(dtype=str)
         if name == "files":
-            for column in ("mb_format", "ping_time_start_us", "ping_time_end_us"):
+            for column in ("mb_format", "ping_time_start_us", "ping_time_end_us", "mblist_returncode"):
                 if column in frame:
                     frame[column] = frame[column].astype("Int64")
+        elif "n_mblist_crash" in frame:
+            frame["n_mblist_crash"] = frame["n_mblist_crash"].astype("Int64")
         atomic_write_parquet(frame.sort_values(order), path)
         if name == "files":
             pending = frame[frame.status.eq("download_mismatch")] if "status" in frame else frame
@@ -365,12 +410,14 @@ def prepare_run(output: Path, roots: list[Path], resume: bool,
     return invalid_pings
 
 
-def record_invocation(output: Path, targets: list[str], ledger: Path, workers: int, resume: bool, *, rerun: bool) -> None:
+def record_invocation(output: Path, targets: list[str], ledger: Path, workers: int, resume: bool, *, rerun: bool,
+                      isolate_mblist_crashes: bool) -> None:
     with (output / "run_invocations.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({
             "started_at_utc": datetime.now(timezone.utc).isoformat(),
             "cruises": targets, "ledger": str(ledger), "workers": workers, "resume": resume,
             "rerun_cruises": targets if rerun else [],
+            "isolate_mblist_crashes": isolate_mblist_crashes,
             "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         }) + "\n")
 
@@ -378,7 +425,7 @@ def record_invocation(output: Path, targets: list[str], ledger: Path, workers: i
 def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path, Path]]], invalid_pings: dict,
         workers: int, resume: bool, data_root: Path = ROOT, *, rerun: bool = False, ledger: Path = LEDGER,
         environment: Path | None = None, options: QualityOptions = QualityOptions(),
-        concurrent_cruises: int = 1, scratch_root: Path | None = None) -> int:
+        concurrent_cruises: int = 1, scratch_root: Path | None = None, isolate_mblist_crashes: bool = True) -> int:
     """Process cruises in list order; up to `concurrent_cruises` run at once, each with its own pool."""
     failures = 0
 
@@ -388,7 +435,8 @@ def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path
             (output / "_completed" / cruise).unlink(missing_ok=True)
             (output / "_checkpoints" / f"{cruise}.json").unlink(missing_ok=True)
         rows, summary = process_cruise(cruise, inputs, output, invalid_pings, workers, data_root, ledger,
-                                       environment=environment, options=options, scratch_root=scratch_root)
+                                       environment=environment, options=options, scratch_root=scratch_root,
+                                       isolate_mblist_crashes=isolate_mblist_crashes)
         checkpoint(output, rows, summary)
         print(f"{cruise}: {summary['status']}; {summary['n_rows']:,} beams; "
               f"{summary['n_selected']:,} selected; {summary['n_cells']:,} cells; "

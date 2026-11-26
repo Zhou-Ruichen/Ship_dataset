@@ -43,6 +43,8 @@ def parser() -> argparse.ArgumentParser:
                                  help="Directory for transient decompressed sources and listings, e.g. /dev/shm/swath "
                                       "(default: the output _tmp directory).")
             command.add_argument("--no-version-selection", action="store_true")
+            command.add_argument("--no-isolate-mblist-crashes", action="store_true",
+                                 help="Treat mblist crashes as cruise failures even if other files contribute cells.")
             command.add_argument("--version-interval-margin-seconds", type=float, default=1,
                                  help="Pad same-line version intervals at each endpoint (default: 1 s).")
             command.add_argument("--no-archive-esf", action="store_true")
@@ -152,7 +154,10 @@ def main(argv: list[str] | None = None) -> int:
     invalid_pings = pipeline.prepare_run(output, roots, args.resume, exclusion_path,
                                          not args.no_exclusions and exclusion_path is None, ledger, data_root,
                                          environment=environment, options=options)
-    pipeline.record_invocation(output, targets, ledger, args.workers, args.resume, rerun=rerun)
+    isolate_mblist_crashes = not args.no_isolate_mblist_crashes
+    pipeline.record_invocation(output, targets, ledger, args.workers, args.resume, rerun=rerun,
+                               isolate_mblist_crashes=isolate_mblist_crashes)
     return pipeline.run(output, targets, directories, invalid_pings, args.workers, args.resume, data_root,
                         rerun=rerun, ledger=ledger, environment=environment, options=options,
-                        concurrent_cruises=args.concurrent_cruises, scratch_root=args.scratch_root)
+                        concurrent_cruises=args.concurrent_cruises, scratch_root=args.scratch_root,
+                        isolate_mblist_crashes=isolate_mblist_crashes)

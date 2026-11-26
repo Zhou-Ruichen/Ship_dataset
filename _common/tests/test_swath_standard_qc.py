@@ -1,6 +1,8 @@
 """Check ping version coverage, source-order joins, ESF and navigation speed."""
 
+from dataclasses import replace
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -9,12 +11,13 @@ import numpy as np
 import pandas as pd
 
 from _common.mbsystem import read_ping_navigation
-from ncei.swath import decode, pipeline, quality, versions
-from ncei.swath.sources import Source
+from ncei.swath import decode, pipeline, qc_products, quality, versions
+from ncei.swath.sources import Source, file_key
 
 
 def source(name, fmt):
-    return Source("T", Path("/raw/T") / name, Path("/raw/T"), Path("T") / name, 0, name, fmt, "", 1)
+    relpath = Path("T") / name
+    return Source("T", Path("/raw") / relpath, Path("/raw/T"), relpath, 0, file_key(relpath), fmt, "", 1)
 
 
 class StandardQualityTest(unittest.TestCase):
@@ -46,6 +49,98 @@ class StandardQualityTest(unittest.TestCase):
         self.assertEqual(versions.describe(raw).group, versions.describe(processed).group)
         self.assertNotEqual(versions.describe(raw).group, versions.describe(different).group)
         self.assertEqual(versions.describe(source("0001_20010827_224840pp.mb57.gz", 57)).role, "edited")
+
+    def test_ex_em304_lines_use_archive_identity_and_actual_ping_intervals(self):
+        for raw_directory, processed_directory, raw_cruise_tag, loser_name in (
+            ("level_00/EX2202_RAW_EM304", "level_01/EX2202_PROCESSED_EM304_OER", "EX2202", "raw"),
+            ("em304", "em304", "EX2201", "gsf"),
+        ):
+            with self.subTest(processed_directory=processed_directory):
+                raw = replace(source(f"{raw_directory}/0076_20220317_051027_{raw_cruise_tag}_MB.kmall.gz", 261),
+                              cruise="EX2202")
+                gsf = replace(source(f"{processed_directory}/0076_20220317_051027_EX2202_MB_EM304.gsf.mb121.gz",
+                                     121), cruise="EX2202")
+                roles, groups = versions.scan_groups([raw, gsf])
+                self.assertEqual(roles[raw.filekey].group, roles[gsf.filekey].group)
+                self.assertEqual(roles[raw.filekey].line, roles[gsf.filekey].line)
+                scans = {raw.filekey: versions.Scan(np.array([2_000_000]), frozenset(), {}),
+                         gsf.filekey: versions.Scan(np.array([2_200_000]), frozenset(), {})}
+                loser = raw if loser_name == "raw" else gsf
+                self.assertEqual(versions.select_versions(groups, roles, scans)[loser.filekey].tolist(), [0])
+                self.assertEqual(versions.select_versions(groups, roles, {raw.filekey: scans[raw.filekey]}), {})
+
+    def test_listing_classifies_only_mblist_crash_signals(self):
+        for program, returncode, error in (("mblist", -11, decode.MblistCrashError),
+                                           ("mblist", -6, decode.MblistCrashError),
+                                           ("mblist", 9, RuntimeError),
+                                           ("mbclean", -6, RuntimeError),
+                                           ("gzip", -11, RuntimeError)):
+            with self.subTest(program=program, returncode=returncode), patch.object(
+                decode.subprocess, "run", return_value=CompletedProcess([program], returncode, stderr=b"diagnostic"),
+            ):
+                with self.assertRaisesRegex(error, "diagnostic") as caught:
+                    decode.run_listing([program])
+                self.assertIs(type(caught.exception), error)
+
+    def test_isolated_scan_or_sounding_crash_keeps_the_kmall_twin(self):
+        raw = replace(source("level_00/EX2303_RAW_EM304/0076_20230617_051027_EX2303_MB.kmall.gz", 261),
+                      cruise="EX2303")
+        gsf = replace(source("level_01/EX2303_PROCESSED_EM304_OER/0076_20230617_051027_EX2303_MB_EM304.gsf.gz",
+                             121), cruise="EX2303")
+        for stage in ("none", "scan", "soundings"):
+            for isolate in (False, True):
+                with self.subTest(stage=stage, isolate=isolate), TemporaryDirectory() as name:
+                    output = Path(name)
+
+                    def scan(record, **kwargs):
+                        if stage == "scan" and record == gsf:
+                            raise decode.MblistCrashError(-11, "navigation listing crash")
+                        return versions.Scan(np.array([1_000_000]), frozenset(), {})
+
+                    def soundings(record, *args, **kwargs):
+                        if stage == "soundings" and record == gsf:
+                            raise decode.MblistCrashError(-6, "sounding listing crash")
+                        depth = 2000. if record == gsf else 2500.
+                        frame = pd.DataFrame(dict(lon=[134.], lat=[38.], depth_raw=[depth],
+                                                  native_quality_state=["good"], epoch_us=[1_000_000],
+                                                  ping_navigation_record_index=[0], valid_ping_navigation=[True]))
+                        frame.attrs.update(n_source_pings=1, navigation=pd.DataFrame(
+                            dict(epoch_us=[1_000_000], ping_navigation_record_index=[0], ping_lon=[134.],
+                                 ping_lat=[38.], valid_ping_navigation=[True])))
+                        return frame
+
+                    with patch.object(pipeline, "scan_version", side_effect=scan), \
+                            patch.object(pipeline, "decode", side_effect=soundings):
+                        rows, summary = pipeline.process_cruise(
+                            raw.cruise, [raw, gsf], output, {}, 1, isolate_mblist_crashes=isolate,
+                        )
+                    crashed = stage != "none"
+                    self.assertEqual(rows[1]["status"], ("mblist_crash" if isolate else "failed") if crashed else "ok")
+                    self.assertEqual(summary["n_mblist_crash"], int(crashed and isolate))
+                    self.assertEqual(rows[1]["mblist_returncode"], {"none": None, "scan": -11, "soundings": -6}[stage])
+                    if crashed and not isolate:
+                        self.assertEqual(summary["status"], "failed")
+                        self.assertFalse((output / "file_cells_1min").exists())
+                        self.assertFalse((output / "cells_1min").exists())
+                    else:
+                        self.assertEqual(summary["status"], "completed")
+                        self.assertEqual(summary["n_selected"], 1)
+                        self.assertEqual(rows[0]["n_version_replaced_pings"], int(not crashed))
+                        self.assertEqual(rows[0]["n_version_adopted_pings"], int(crashed))
+                        for file_cells in (False, True):
+                            cells, units, _ = qc_products.read_swath(output, file_cells=file_cells)
+                            self.assertEqual(cells.depth_m.tolist(), [2500. if crashed else 2000.])
+                            self.assertEqual(units.has_mblist_crash.tolist(), [crashed])
+
+    def test_cruise_with_no_soundings_after_crash_stays_failed(self):
+        raw = source("avon.all", 58)
+        with TemporaryDirectory() as name, patch.object(pipeline, "decode",
+                                                        side_effect=decode.MblistCrashError(-11, "mblist crash")):
+            output = Path(name)
+            [row], summary = pipeline.process_cruise(raw.cruise, [raw], output, {}, 1)
+            self.assertEqual((row["status"], summary["status"], summary["n_mblist_crash"]),
+                             ("mblist_crash", "failed", 1))
+            self.assertFalse(list(output.rglob("*.parquet")))
 
     def test_unlabelled_gsf_requires_evidence(self):
         raw, gsf = source("reson/T.XTF.mb84.gz", 84), source("reson/T.gsf.mb121.gz", 121)

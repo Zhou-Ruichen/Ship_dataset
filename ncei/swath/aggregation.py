@@ -21,6 +21,7 @@ AGG_SCHEMA = pa.schema([
 ])
 QUARTILE_COLUMNS = ["q25_depth_m", "q75_depth_m"]
 PING_TIME_COLUMNS = ["ping_time_start_us", "ping_time_end_us"]
+MBLIST_CRASH_FLAG = "has_mblist_crash"
 
 
 def source_labels(formats: list[int]) -> tuple[str, str]:
@@ -86,7 +87,8 @@ def aggregate_cells(points: pd.DataFrame, cruise: str, formats: list[int]) -> pd
     return result.assign(**dict(zip(QUARTILE_COLUMNS, quantiles.to_numpy().T)))
 
 
-def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_format: int, sign: int) -> int:
+def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_format: int, sign: int,
+                   has_mblist_crash: bool = False) -> int:
     """Write one source file's 1-arcmin cells with the cells' first and last ping times."""
     points = pd.read_parquet(shard)
     points["depth_m_positive_down"] = points.pop("depth_raw") * sign
@@ -97,24 +99,30 @@ def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_form
     times = times.reindex(_encode_cell_key(cells.lon_bin.to_numpy(dtype=np.int64),
                                          cells.lat_bin.to_numpy(dtype=np.int64)))
     cells[PING_TIME_COLUMNS] = times.to_numpy()
+    if has_mblist_crash:
+        cells[MBLIST_CRASH_FLAG] = True
     atomic_write_parquet(cells, output / f"{filekey}.parquet")
     return len(cells)
 
 
-def aggregate_partition(path: Path, destination: Path, cruise: str, formats: list[int]) -> tuple[int, int]:
+def aggregate_partition(path: Path, destination: Path, cruise: str, formats: list[int],
+                        has_mblist_crash: bool) -> tuple[int, int]:
     """Aggregate one partition of complete cells and remove its point file."""
     columns = ["lon", "lat", "depth_m_positive_down"]
     points = pd.concat([batch.to_pandas() for batch in pq.ParquetFile(path).iter_batches(
         batch_size=500_000, columns=columns)], ignore_index=True) if pq.ParquetFile(path).metadata.num_rows else (
             pd.DataFrame(columns=columns))
     result = aggregate_cells(points, cruise, formats)
+    if has_mblist_crash:
+        result[MBLIST_CRASH_FLAG] = True
     atomic_write_parquet(result, destination)
     path.unlink()
     return len(result), int(result.n_points_pass.sum())
 
 
 def aggregate_cruise(shards: list[Path], work: Path, output: Path, cruise: str,
-                     formats: list[int], sign: int, n_selected: int, *, dispatch=map) -> dict:
+                     formats: list[int], sign: int, n_selected: int, *, dispatch=map,
+                     has_mblist_crash: bool = False) -> dict:
     """Apply the canonical aggregation to disjoint groups of complete cells.
 
     Partitions hold whole cells, so `dispatch` may aggregate them in parallel.
@@ -123,7 +131,7 @@ def aggregate_cruise(shards: list[Path], work: Path, output: Path, cruise: str,
     inputs = partition_inputs(shards, work, sign, n_parts)
     cell_paths = [output if len(inputs) == 1 else work / f"cells-{i}.parquet" for i in range(len(inputs))]
     totals = list(dispatch(aggregate_partition, inputs, cell_paths,
-                           [cruise] * len(inputs), [formats] * len(inputs)))
+                           [cruise] * len(inputs), [formats] * len(inputs), [has_mblist_crash] * len(inputs)))
     n_cells = sum(cells for cells, _ in totals)
     n_points = sum(points for _, points in totals)
     if len(cell_paths) > 1:
