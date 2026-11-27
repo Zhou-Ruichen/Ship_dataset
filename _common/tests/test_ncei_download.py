@@ -5,9 +5,12 @@ import json
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import pandas as pd
 
 from ncei.download import SHIPS
 from ncei.download.__main__ import main
@@ -16,6 +19,7 @@ from ncei.download.inventory import (
     inventory, listing_failures, load_plan, parse_listing, platform_parts,
     target_path, tree_items, write_json,
 )
+from ncei.download.log import merge
 from ncei.download.transport import DiskFloorError, Transport, header_total
 from ncei.download.verify import completeness
 
@@ -228,7 +232,7 @@ class TestNceiDownload(unittest.TestCase):
                         "url": f"http://127.0.0.1:{server.server_port}/file",
                         "exact_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                 result = fetch([item], root / "raw", root / "work",
-                               Transport([""]), workers=1, attempts=1)
+                               Transport([""]), workers=1, attempts=1, no_replace=True)
                 self.assertEqual(result["failed"], 0)
                 self.assertEqual(part.with_suffix("").read_bytes(), data)
                 self.assertEqual(requests, ["bytes=250-"])
@@ -236,6 +240,98 @@ class TestNceiDownload(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+    def test_bounded_fetch_does_not_replace_target_created_during_transfer(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            item = {"survey_id": "S1", "channel": "r2r", "url": "https://example.test/1",
+                    "exact_bytes": 3}
+            target = target_path(root / "raw", item)
+            transport = Mock()
+            transport.proxy_for_file.return_value = ""
+
+            def succeed(url, dest, **kwargs):
+                self.assertEqual(kwargs["max_bytes"], 3)
+                target.write_bytes(b"keep")
+                dest.write_bytes(b"new")
+                kwargs["headers"].write_text("HTTP/2 200\nContent-Length: 3\n\n")
+                return 200, 3, 0
+
+            transport.curl.side_effect = succeed
+            result = fetch([item], root / "raw", root / "work", transport,
+                           workers=1, attempts=1, no_replace=True)
+            self.assertEqual(result["failed"], 1)
+            self.assertEqual(target.read_bytes(), b"keep")
+            self.assertEqual(Path(str(target) + ".part").read_bytes(), b"new")
+
+    def test_bounded_fetch_recovers_full_partial_if_range_total_omitted(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            item = {"survey_id": "S1", "channel": "r2r", "url": "https://example.test/1",
+                    "exact_bytes": 3}
+            target = target_path(root / "raw", item)
+            part = Path(str(target) + ".part")
+            part.parent.mkdir(parents=True)
+            part.write_bytes(b"abc")
+            transport = Mock()
+            transport.proxy_for_file.return_value = "socks5h://127.0.0.1:18089"
+
+            def unsatisfiable(url, dest, **kwargs):
+                self.assertEqual(kwargs["proxy"], transport.proxy_for_file.return_value)
+                self.assertTrue(kwargs["resume"])
+                kwargs["headers"].write_text("HTTP/2 416\nContent-Length: 12\n\n")
+                return 416, 0, 0
+
+            transport.curl.side_effect = unsatisfiable
+            result = fetch([item], root / "raw", root / "work", transport,
+                           workers=1, attempts=1, no_replace=True)
+            self.assertEqual(result["failed"], 0)
+            self.assertEqual(target.read_bytes(), b"abc")
+            self.assertFalse(part.exists())
+
+    def test_curl_size_limit_rejects_an_oversize_response(self):
+        data = b"oversized"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as root:
+                dest = Path(root) / "file.part"
+                url = f"http://127.0.0.1:{server.server_port}/file"
+                _, received, status = Transport([""]).curl(url, dest, max_bytes=3)
+                self.assertEqual((received, status), (0, 63))
+                self.assertFalse(dest.exists())
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+    def test_concurrent_merges_keep_both_work_directories(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            ledger = root / "downloads.parquet"
+            works = [root / "first", root / "second"]
+            sources = [SHIPS + f"ship/{work.name}/multibeam/a.gz" for work in works]
+            for work, url in zip(works, sources):
+                work.mkdir()
+                row = {"survey_id": work.name, "channel": "platforms_tree", "source_url": url,
+                       "bytes": 3, "sha256": "a" * 64, "downloaded_at_utc": "2026-11-27T21:00:00Z",
+                       "status": "ok", "worker": "test", "port": 2085}
+                (work / "download-test.jsonl").write_text(json.dumps(row) + "\n")
+            with ThreadPoolExecutor(2) as executor:
+                list(executor.map(lambda work: merge(work, ledger), works))
+            self.assertEqual(set(pd.read_parquet(ledger).source_url), set(sources))
 
     def test_disk_floor_records_failure_without_promoting(self):
         with tempfile.TemporaryDirectory() as root:

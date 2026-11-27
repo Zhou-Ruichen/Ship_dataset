@@ -2,6 +2,7 @@
 
 import shutil
 from datetime import datetime
+from fcntl import LOCK_EX, flock
 from pathlib import Path
 
 import pandas as pd
@@ -20,10 +21,16 @@ def merge(work: Path, path: Path) -> int:
     if new.empty:
         print("merge: no successful records")
         return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        flock(lock, LOCK_EX)
+        return _merge_locked(new, path)
+
+
+def _merge_locked(new: pd.DataFrame, path: Path) -> int:
     data = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=LOG_COLUMNS)
     combined = pd.concat([data[LOG_COLUMNS], new[LOG_COLUMNS]], ignore_index=True)
     combined = combined.drop_duplicates(subset=["channel", "source_url"], keep="last")
-    path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         backup = path.with_suffix(f".parquet.bak-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}")
         shutil.copy2(path, backup)

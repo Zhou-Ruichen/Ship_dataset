@@ -56,8 +56,11 @@ class Transport:
         with self.lock:
             return next(self.proxies)
 
+    def proxy_for_file(self, url: str, partial: Path) -> str:
+        return self.next_proxy()
+
     def curl(self, url: str, dest: Path, *, resume=False, timeout=120,
-             proxy=None, headers=None, stall_guard=False, min_free_bytes=0):
+             proxy=None, headers=None, stall_guard=False, min_free_bytes=0, max_bytes=0):
         args = ["curl", "-L", "--silent", "--show-error", "--fail",
                 "--connect-timeout", "10", "--max-time", str(timeout),
                 "-A", USER_AGENT, "--proxy",
@@ -69,6 +72,8 @@ class Transport:
             args += ["-D", str(headers)]
         if resume:
             args += ["-C", "-"]
+        if max_bytes:
+            args += ["--max-filesize", str(max_bytes)]
         args.append(url)
         if min_free_bytes:
             check_space(dest.parent, min_free_bytes)

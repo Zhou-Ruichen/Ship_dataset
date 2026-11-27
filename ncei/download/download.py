@@ -50,7 +50,7 @@ def diff(items: list[dict], raw: Path, work: Path, *, survey_order=None,
 
 def fetch(todo: list[dict], raw: Path, work: Path, transport, *,
           workers=32, attempts=3, tag="tierA-gapfill", min_free_bytes=0,
-          platforms_root: Path | None = None) -> dict:
+          platforms_root: Path | None = None, no_replace=False) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     logfile = work / f"download-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.jsonl"
     lock = threading.Lock()
@@ -64,30 +64,38 @@ def fetch(todo: list[dict], raw: Path, work: Path, transport, *,
         target = target_path(raw, item, platforms_root)
         digest, size, exact, port = None, 0, None, None
         status = "ok"
+        skipped = False
         try:
             if missing_reason(item, target) is None:
                 size = target.stat().st_size
                 digest = item.get("sha256")
                 skipped = True
             else:
-                skipped = False
+                if no_replace and (target.exists() or target.is_symlink()):
+                    raise FileExistsError(target)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 part = Path(str(target) + ".part")
                 header = work / f"hdr-{threading.get_ident()}.txt"
                 resume = True
                 for attempt in range(attempts):
-                    proxy = transport.next_proxy()
+                    proxy = (transport.proxy_for_file(item["url"], part)
+                             if no_replace else transport.next_proxy())
                     port = urlsplit(proxy).port if proxy else None
+                    limits = {}
+                    if no_replace:
+                        offset = part.stat().st_size if resume and part.exists() else 0
+                        limits["max_bytes"] = max(1, item["exact_bytes"] - offset)
                     code, _, rc = transport.curl(
                         item["url"], part, resume=resume, proxy=proxy,
                         timeout=TRANSFER_TIMEOUT, stall_guard=True, headers=header,
-                        min_free_bytes=min_free_bytes)
+                        min_free_bytes=min_free_bytes, **limits)
                     exact = header_total(header)
                     size = part.stat().st_size if part.exists() else 0
                     status = f"failed:curl_{code}rc{rc}"
+                    range_total = item["exact_bytes"] if exact is None and no_replace else exact
                     complete = part.exists() and (
                         (code in (200, 206) and rc == 0)
-                        or (code == 416 and exact is not None and size == exact))
+                        or (code == 416 and range_total is not None and size == range_total))
                     if exact is not None and size != exact:
                         status = f"failed:short:{size}<{exact}" if size < exact else f"failed:size:{size}!={exact}"
                         complete = False
@@ -103,7 +111,11 @@ def fetch(todo: list[dict], raw: Path, work: Path, transport, *,
                             status = "failed:sha256"
                             resume = False
                         else:
-                            part.replace(target)
+                            if no_replace:
+                                target.hardlink_to(part)
+                                part.unlink()
+                            else:
+                                part.replace(target)
                             status = "ok"
                             break
                     # A server without byte ranges needs one fresh transfer.
@@ -116,6 +128,10 @@ def fetch(todo: list[dict], raw: Path, work: Path, transport, *,
         except DiskFloorError:
             stopped.set()
             status, skipped = "failed:disk_floor", False
+        except FileExistsError:
+            if not no_replace:
+                raise
+            status = "failed:target_exists"
         record = {
             "survey_id": item["survey_id"],
             "channel": item.get("channel", "platforms_tree"),

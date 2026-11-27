@@ -51,6 +51,7 @@ ncei/docs/*_test100.md
 ncei/raw_round2/
 # Timestamped log backups written by 41_tier_a_gapfill.py --stage merge.
 ncei/manifests/*.bak-*
+ncei/manifests/*.parquet.lock
 # Scraped MBBDB catalogue pages kept on disk as survey evidence.
 reports/mbbdb_20261019/
 
