@@ -49,13 +49,18 @@ class CellAggregationTest(unittest.TestCase):
         self.assertEqual(result.std_depth_m.iloc[1], 0.0)
         self.assertNotIn("n_unique_triples", result)
 
-    def test_inclusive_bin_key(self):
-        lon_bin, lat_bin = compute_bins(np.array([-180.0, 180.0]), np.array([-90.0, 90.0]))
-        decoded = decode_cell_key(encode_cell_key(lon_bin, lat_bin))
-        np.testing.assert_array_equal(decoded, ([0, 21600], [0, 10800]))
-        np.testing.assert_array_equal(
-            cell_id_from_bins(lat_bin, lon_bin), ["1min_0_0", "1min_10800_21600"],
-        )
+    def test_pole_and_antimeridian_bins(self):
+        for cells_per_degree in (None, 60):
+            lon_bin, lat_bin = compute_bins(
+                np.array([-180.0, 180.0, np.nextafter(180.0, 0)]),
+                np.array([-90.0, 90.0, np.nextafter(90.0, 0)]),
+                cells_per_degree=cells_per_degree,
+            )
+            decoded = decode_cell_key(encode_cell_key(lon_bin, lat_bin))
+            np.testing.assert_array_equal(decoded, ([0, 0, 21599], [0, 10799, 10799]))
+            np.testing.assert_array_equal(
+                cell_id_from_bins(lat_bin, lon_bin), ["1min_0_0", "1min_10799_0", "1min_10799_21599"],
+            )
 
     def test_latitude_band_dtype_and_polar_cap(self):
         latitude = pd.Series([-90.0, -1.0, 90.0])

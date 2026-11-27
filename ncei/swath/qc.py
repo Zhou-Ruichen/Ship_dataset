@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from _common.file_io import atomic_write_parquet
-from _common.io_manifest import write_product_manifest
+from _common.io_manifest import sha256_file, write_product_manifest
 from _common.overlap_residuals import nmad, safe_rmse
 
 from . import qc_evidence, qc_products
@@ -31,6 +31,8 @@ def add_arguments(command: argparse.ArgumentParser) -> None:
                          help="Data checkout containing the JAMSTEC primary ship validation grid.")
     command.add_argument("--min-other-groups", type=int, help="Number of other NCEI cruises required per cell.")
     command.add_argument("--max-rounds", type=int, help="Maximum decision rounds.")
+    command.add_argument("--exclude-files", type=Path, help="File mode: TSV keyed by cruise and filekey.")
+    command.add_argument("--exclude-file-cells", type=Path, help="File mode: Parquet keyed by cruise, filekey and cell_id.")
 
 
 def evaluate_round(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, *, file_cells: bool):
@@ -111,10 +113,20 @@ def run(args: argparse.Namespace) -> int:
             raise ValueError("tvu.spread_difference_multiplier must be positive and finite")
 
     file_cells = args.unit == "file"
+    exclusion_paths = [path for path in (args.exclude_files, args.exclude_file_cells) if path is not None]
+    if exclusion_paths and not file_cells:
+        raise ValueError("Navigation exclusions require --unit file")
     cells, units, cruise_names = qc_products.read_swath(root, file_cells=file_cells, include_cell_iqr=use_cell_iqr)
+    n_input_before_navigation = len(cells)
+    if exclusion_paths:
+        cells, navigation = qc_products.apply_navigation_exclusions(
+            cells, units, args.exclude_files, args.exclude_file_cells
+        )
+        atomic_write_parquet(navigation, output / "navigation_removed_cells.parquet")
+        print(f"Navigation: excluded {len(navigation):,} file-cell rows before comparisons", flush=True)
     units = qc_products.add_source_metadata(root, units, file_cells=file_cells)
     jamstec = qc_products.read_jamstec(reference_path)
-    print(f"{args.unit}: {len(units):,} units; {len(cells):,} {args.unit}-cell rows", flush=True)
+    print(f"{args.unit}: {cells.unit.nunique():,} units; {len(cells):,} {args.unit}-cell rows", flush=True)
 
     action_history, round_history, summaries = [], [], []
     initial_overlap = None
@@ -177,6 +189,9 @@ def run(args: argparse.Namespace) -> int:
         "config_sha256": hashlib.sha256(config_bytes).hexdigest(), "config": source_config,
         "effective_config": config,
         "code_commit": code_commit,
+        "navigation_exclusion_inputs_sha256": {str(path.resolve()): sha256_file(path) for path in exclusion_paths},
+        "n_input_cells_before_navigation": n_input_before_navigation,
+        "n_navigation_removed_cells": n_input_before_navigation - len(cells),
         "stop_reason": status, "n_rounds": number, "n_input_cells": len(cells),
         "n_retained_input_cells": len(retained), "n_retained_cruise_cells": n_cruise_cells,
         "n_combined_cells": n_combined_cells,

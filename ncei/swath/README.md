@@ -300,6 +300,12 @@ python -m ncei.swath qc --input-root path/to/swath_run \
   --qc-output-root path/to/swath_qc --unit file --rule tvu
 ```
 
+File mode can apply `--exclude-files` (TSV: `cruise`, `filekey`) and
+`--exclude-file-cells` (Parquet: `cruise`, `filekey`, `cell_id`) before any
+leave-one-cruise-out comparisons. The output `navigation_removed_cells.parquet`
+records these removals separately from the depth QC, and `run_parameters.json`
+records the exclusion input hashes.
+
 The residual is the unit's positive-down median depth minus the reference
 depth in the same 1′ cell. For each other NCEI cruise, take the equally
 weighted median of its contributing file cells. The leave-one-cruise-out

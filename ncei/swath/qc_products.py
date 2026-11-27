@@ -106,6 +106,36 @@ def tidal_datum(fields) -> tuple[str | None, str]:
     return datum, status
 
 
+def apply_navigation_exclusions(cells: pd.DataFrame, units: pd.DataFrame, files: Path | None, file_cells: Path | None):
+    keys = ["cruise", "filekey"]
+    unit_lookup = units.rename(columns={"cruise_id": "cruise", "unit_id": "filekey"}).reset_index()
+    file_mask = pd.Series(False, index=cells.index)
+    cell_mask = file_mask.copy()
+    if files is not None:
+        listed = pd.read_csv(files, sep="\t", usecols=keys, dtype=str)
+        matched = listed.merge(unit_lookup, on=keys, how="left", validate="one_to_one")
+        if matched.unit.isna().any():
+            raise ValueError(f"Unmatched exclusion files in {files}")
+        file_mask = cells.unit.isin(matched.unit)
+    if file_cells is not None:
+        listed = pd.read_parquet(file_cells, columns=[*keys, "cell_id"])
+        matched = listed.merge(unit_lookup, on=keys, how="left", validate="many_to_one")
+        if matched.unit.isna().any():
+            raise ValueError(f"Unmatched file keys in {file_cells}")
+        candidates = cells.loc[cells.unit.isin(matched.unit), ["unit", "cell"]]
+        longitude, latitude = decode_cell_key(candidates.cell.to_numpy())
+        candidates["cell_id"] = cell_id_from_bins(pd.Series(latitude), pd.Series(longitude)).to_numpy()
+        hits = matched.merge(candidates[["unit", "cell_id"]].reset_index(names="row"),
+                             on=["unit", "cell_id"], how="left", validate="one_to_one")
+        if hits.row.isna().any() or file_mask.loc[hits.row].any():
+            raise ValueError(f"Unmatched or redundant file-cell exclusions in {file_cells}")
+        cell_mask.loc[hits.row] = True
+    removed = name_units(cells.loc[file_mask | cell_mask, ["unit", "cruise", "cell", "depth_m", "n_points"]],
+                         units, cell_id=True)
+    removed["removal_reason"] = np.where(file_mask.loc[removed.index], "navigation_file", "navigation_file_cell")
+    return cells.loc[~(file_mask | cell_mask)], removed
+
+
 def add_source_metadata(root: Path, units: pd.DataFrame, *, file_cells: bool) -> pd.DataFrame:
     manifest = root / "files.parquet"
     if not manifest.exists():

@@ -29,6 +29,22 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         self.assertEqual(result.loc[6, "n_other_groups"], 1)
         self.assertTrue(np.isnan(result.loc[6, "loo_reference_m"]))
 
+    def test_navigation_file_and_cell_exclusions_leave_other_same_cell_observations(self):
+        cells = pd.DataFrame({
+            "unit": [0, 1, 1, 2], "cruise": [0, 0, 0, 1], "cell": [1, 1, 2, 1],
+            "depth_m": [1000.0, 2000.0, 40.0, 50.0], "n_points": [10, 5, 20, 30],
+        })
+        units = pd.DataFrame({"cruise_id": ["A", "A", "B"], "unit_id": ["00a", "00b", "00a"]})
+        units.index.name = "unit"
+        with tempfile.TemporaryDirectory() as temporary:
+            files = Path(temporary) / "files.tsv"
+            file_cells = Path(temporary) / "cells.parquet"
+            files.write_text("cruise\tfilekey\nA\t00a\n")
+            pd.DataFrame({"cruise": ["A"], "filekey": ["00b"], "cell_id": ["1min_0_1"]}).to_parquet(file_cells)
+            retained, removed = qc_products.apply_navigation_exclusions(cells, units, files, file_cells)
+        self.assertEqual(retained.index.tolist(), [2, 3])
+        self.assertEqual(removed.removal_reason.tolist(), ["navigation_file", "navigation_file_cell"])
+
     def test_rules_evaluate_thresholds_and_jamstec_only_review(self):
         evidence = pd.DataFrame({
             "loo_n_overlap": [20, 19, 20, 20, 50, 50, 1, 0, 20, 20],

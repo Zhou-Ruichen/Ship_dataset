@@ -17,6 +17,10 @@ def compute_bins(lon, lat, cell_deg=CELL_SIZE_DEG, *, cells_per_degree=None, dty
     else:
         lon_bin = (lon + 180.0) / cell_deg
         lat_bin = (lat + 90.0) / cell_deg
+    n_lon = round(360.0 * cells_per_degree) if cells_per_degree is not None else round(360.0 / cell_deg)
+    n_lat = round(180.0 * cells_per_degree) if cells_per_degree is not None else round(180.0 / cell_deg)
+    lon_bin = np.where(lon == 180.0, 0, np.where(lon < 180.0, np.minimum(lon_bin, n_lon - 1), lon_bin))
+    lat_bin = np.where(lat <= 90.0, np.minimum(lat_bin, n_lat - 1), lat_bin)
     return np.floor(lon_bin).astype(dtype), np.floor(lat_bin).astype(dtype)
 
 
