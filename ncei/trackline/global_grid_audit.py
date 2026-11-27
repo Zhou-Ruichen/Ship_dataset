@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 
 from _common.io_manifest import write_product_manifest
 from _common.overlap_residuals import nmad
+from ncei.swath.qc_evidence import tvu
 
 OCEAN_SHAPE = (10800, 21600)
 
@@ -121,8 +122,8 @@ def audit_multibeam(strict: Path, swath_qc: Path) -> dict:
                             filters=[("source_provider", "==", "jamstec")]).dropna(subset=["ncei_swath_median_depth_m"])
     depth = cells.representative_depth_m
     residual = cells.ncei_swath_median_depth_m - depth
-    tvu = json.loads((swath_qc / "run_parameters.json").read_text())["effective_config"]["tvu"]
-    limit = tvu["difference_multiplier"] * np.hypot(tvu["a_m"], tvu["b_m"] * depth)
+    config = json.loads((swath_qc / "run_parameters.json").read_text())["effective_config"]["tvu"]
+    limit = config["difference_multiplier"] * tvu(depth, config)
     exceeded = residual.abs().gt(limit)
     by_depth = {}
     sections = pd.cut(depth, [0, 200, 1000, 3000, np.inf], labels=["0–200", "200–1000", "1000–3000", ">3000"])
@@ -165,9 +166,9 @@ def main() -> None:
     if args.output.exists():
         raise FileExistsError(args.output)
     results = {
-        "grid": compare_grids(args.r2, args.r3, args.ocean_reference),
         "jamstec_swath": audit_multibeam(args.strict, args.swath_qc),
         "tracks": track_transitions(args.r2_tracks, args.r3_tracks),
+        "grid": compare_grids(args.r2, args.r3, args.ocean_reference),
     }
     write_product_manifest(args.output, results, ensure_ascii=False)
 

@@ -1,8 +1,12 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import pandas as pd
 
 from ncei.trackline.global_grid import aggregate_sb, merge_layers, positive_sb_cells
+from ncei.trackline.global_grid_audit import audit_multibeam
 from ncei.trackline.validation_products import core_frame
 from ncei.trackline.validation_swath import combine_multibeam
 
@@ -18,6 +22,28 @@ def grid_rows(lon_bins):
 
 
 class GlobalGridR3Tests(unittest.TestCase):
+    def test_multibeam_audit_uses_configured_tvu_and_cruise_cells(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            strict = root / "strict.parquet"
+            pd.DataFrame({
+                "cell_id": ["cell-1", "cell-2"], "source_provider": "jamstec",
+                "representative_depth_m": [100.0, 100.0],
+                "ncei_swath_median_depth_m": [106.0, 108.0],
+            }).to_parquet(strict, index=False)
+            (root / "cells_1min").mkdir()
+            pd.DataFrame({"cell_id": ["cell-2"], "median_depth_m": [110.0]}).to_parquet(
+                root / "cells_1min/cruise.parquet", index=False,
+            )
+            (root / "run_parameters.json").write_text(json.dumps({
+                "effective_config": {"tvu": {"a_m": 1, "b": 0.023, "difference_multiplier": 2 ** 1.5}},
+            }))
+            result = audit_multibeam(strict, root)
+        self.assertEqual(result["all_overlap"]["exceeds_limit"], 1)
+        self.assertEqual(result["top10_contributing_cruises"], [
+            {"cruise": "cruise", "n_combined_outlier_cells": 1, "n_cruise_also_exceeds": 1},
+        ])
+
     def test_multibeam_precedence_keeps_jamstec_estimate_and_swath_evidence(self):
         jamstec = core_frame(grid_rows([0]).assign(
             representative_depth_m=200.0, source_provider="jamstec", source_dataset="NCEI_multibeam",
