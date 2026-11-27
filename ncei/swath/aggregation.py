@@ -46,10 +46,8 @@ def partition_inputs(shards: list[Path], work: Path, sign: int, n_parts: int) ->
                 if n_parts == 1:
                     groups = [(0, slice(None))]
                 else:
-                    # Use the canonical 1-minute bin expression only to keep cells intact.
-                    x = np.floor((lon + 180) * 60).astype(np.int64)
-                    y = np.floor((lat + 90) * 60).astype(np.int64)
-                    buckets = ((x * 73_856_093) ^ (y * 19_349_663)) % n_parts
+                    lon_bin, lat_bin = compute_bins(lon, lat, cells_per_degree=60.0)
+                    buckets = ((lon_bin * 73_856_093) ^ (lat_bin * 19_349_663)) % n_parts
                     order = np.argsort(buckets, kind="stable")
                     ids, starts = np.unique(buckets[order], return_index=True)
                     groups = [(int(key), order[start:end]) for key, start, end in
@@ -79,8 +77,7 @@ def aggregate_cells(points: pd.DataFrame, cruise: str, formats: list[int]) -> pd
                                   branch="multibeam_ncei", manual_review_flag=False)
     if points.empty:
         return result.assign(**{name: pd.Series(dtype=float) for name in QUARTILE_COLUMNS})
-    lon_bin = np.floor((points.lon.to_numpy() + 180.0) * 60.0).astype(np.int64)
-    lat_bin = np.floor((points.lat.to_numpy() + 90.0) * 60.0).astype(np.int64)
+    lon_bin, lat_bin = compute_bins(points.lon.to_numpy(), points.lat.to_numpy(), cells_per_degree=60.0)
     quantiles = (points.depth_m_positive_down.groupby(_encode_cell_key(lon_bin, lat_bin), sort=False)
                  .quantile([0.25, 0.75]).unstack())
     quantiles = quantiles.reindex(_encode_cell_key(cells.lon_bin.to_numpy(), cells.lat_bin.to_numpy()))

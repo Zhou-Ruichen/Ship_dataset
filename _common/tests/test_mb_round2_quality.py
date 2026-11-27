@@ -232,6 +232,28 @@ class StreamingSwathTest(unittest.TestCase):
             pd.testing.assert_frame_equal(pd.read_parquet(root / 'one.parquet'), pd.read_parquet(root / 'many.parquet'),
                                           check_exact=True)
 
+    def assert_boundary_cell(self, lon, lat, depth, cell_id, quartiles):
+        points = pd.DataFrame({'lon': lon, 'lat': lat, 'depth_raw': depth})
+        with self.subTest(operation='partition'), tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            shard = root / 'file.parquet'
+            points.to_parquet(shard, index=False)
+            partitions = aggregation.partition_inputs([shard], root, 1, 7)
+            self.assertEqual(len(partitions), 1)
+
+        with self.subTest(operation='aggregate'):
+            cells = aggregation.aggregate_cells(points.rename(columns={'depth_raw': 'depth_m_positive_down'}),
+                                                'TEST', [41])
+            self.assertEqual(cells.cell_id.tolist(), [cell_id])
+            self.assertEqual(cells.n_points_pass.tolist(), [2])
+            self.assertEqual(cells.loc[0, ['q25_depth_m', 'q75_depth_m']].tolist(), quartiles)
+
+    def test_pole_partition_and_quartiles_use_the_last_latitude_bin(self):
+        self.assert_boundary_cell([0., 0.], [90., 89.9999], [200., 600.], '1min_10799_10800', [300., 500.])
+
+    def test_antimeridian_partition_and_quartiles_use_the_first_longitude_bin(self):
+        self.assert_boundary_cell([-180., 180.], [0., 0.], [100., 300.], '1min_5400_0', [150., 250.])
+
     def test_format_interval_union_does_not_fill_gaps(self):
         left = format_times.interval_union([(0, 20), (10, 30), (50, 100)])
         right = [(35, 40), (60, 80)]

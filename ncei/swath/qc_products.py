@@ -65,7 +65,7 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
                 frame = parquet.read(columns=[*required, *time_cols, *spread_cols, *flags]).to_pandas()
             keys = cell_keys(frame)
             physical = np.isfinite(frame.median_depth_m) & frame.median_depth_m.gt(0) & frame.n_points_pass.gt(0)
-            bins = frame.lon_bin.between(0, 21_599) & frame.lat_bin.between(0, 10_800)
+            bins = frame.lon_bin.between(0, 21_599) & frame.lat_bin.between(0, 10_799)
             if not (physical & bins).all():
                 raise ValueError(f"Invalid 1-arcmin bins, positive-down depths or sounding counts in {path}")
             if pd.Index(keys).has_duplicates:

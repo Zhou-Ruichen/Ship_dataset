@@ -154,6 +154,20 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         self.assertEqual(actual[aggregation.PING_TIME_COLUMNS].to_numpy().tolist(),
                          [[1_000_001, 1_000_002], [1_000_000, 1_000_000]])
 
+    def test_qc_rejects_out_of_range_polar_bin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cruise = root / "file_cells_1min" / "CR"
+            cruise.mkdir(parents=True)
+            cells = pd.DataFrame({"lon_bin": [0], "lat_bin": [10_799],
+                                  "median_depth_m": [200.0], "n_points_pass": [2]})
+            path = cruise / "source.parquet"
+            cells.to_parquet(path)
+            self.assertEqual(len(qc_products.read_swath(root, file_cells=True)[0]), 1)
+            cells.assign(lat_bin=10_800).to_parquet(path)
+            with self.assertRaisesRegex(ValueError, "Invalid 1-arcmin bins"):
+                qc_products.read_swath(root, file_cells=True)
+
     def test_file_segments_and_antimeridian_neighbors(self):
         cells = pd.DataFrame({
             "cell": [1, 2, 3, 4, 5], "ping_time_start_us": [4, 1, 3, 2, 20],
