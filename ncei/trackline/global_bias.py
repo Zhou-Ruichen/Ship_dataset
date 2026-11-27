@@ -57,6 +57,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--overwrite", action="store_true",
         help="replace only this script's global outputs",
     )
+    parser.add_argument("--skip-coverage", action="store_true", help="Write bias and adjusted cells without legacy coverage figures.")
     return parser.parse_args(argv)
 
 
@@ -227,13 +228,15 @@ def build_coverage(sb: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def write_manifest(biases: pd.DataFrame, n_files: int, n_rows: int) -> None:
+def write_manifest(biases: pd.DataFrame, n_files: int, n_rows: int, *, skip_coverage: bool) -> None:
     payload = {
         "name": "global_singlebeam_track_bias_and_adjusted_cells",
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "created_by": f"{sys.executable} -m ncei.trackline global-bias --overwrite",
+        "created_by": f"{sys.executable} -m ncei.trackline global-bias" + (" --skip-coverage" if skip_coverage else ""),
         "source_paths": [str(MANIFEST_PATH), str(SB_ROOT), str(MB_STRICT_PATH)],
-        "output_paths": [str(BIAS_PATH), str(ADJUSTED_ROOT), str(COVERAGE_ROOT), str(COVERAGE_STATS_PATH)],
+        "output_paths": [str(BIAS_PATH), str(ADJUSTED_ROOT)] + (
+            [] if skip_coverage else [str(COVERAGE_ROOT), str(COVERAGE_STATS_PATH)]
+        ),
         "counts": {"bias_rows": len(biases), "adjusted_files": n_files, "adjusted_rows": n_rows},
         "bias_rule": "weighted median of SB-minus-strict-MB cell residuals; apply for n>=5 and abs(bias)>=2*NMAD",
         "depth_unit": "m, positive down",
@@ -254,11 +257,9 @@ def main(argv: list[str] | None = None) -> int:
     biases = estimate_biases(sb, mb, manifest)
     atomic_write_parquet(biases, BIAS_PATH)
     n_files, n_rows = write_adjusted_files(biases)
-    coverage = build_coverage(sb)
-    atomic_write_parquet(coverage, COVERAGE_STATS_PATH)
-    write_manifest(biases, n_files, n_rows)
-    print(
-        f"Wrote {len(biases)} bias rows, {n_files} adjusted files / {n_rows} cells, "
-        f"and {len(FIGURE_SOURCES) + 1} coverage figures."
-    )
+    if not args.skip_coverage:
+        coverage = build_coverage(sb)
+        atomic_write_parquet(coverage, COVERAGE_STATS_PATH)
+    write_manifest(biases, n_files, n_rows, skip_coverage=args.skip_coverage)
+    print(f"Wrote {len(biases)} bias rows, {n_files} adjusted files / {n_rows} cells.")
     return 0

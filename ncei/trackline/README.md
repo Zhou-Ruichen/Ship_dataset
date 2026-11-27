@@ -51,6 +51,39 @@ write suffixed overlap outputs and still use the complete cross-branch table
 for the policy sidecar. Run `validation-cells` separately; it reads the
 published sidecar and merged branches. `global-grid` refuses an existing round.
 
+## Build the next global grid with swath multibeam
+
+From a fixed-commit worktree, build a new strict multibeam table with
+`validation-cells --swath-qc-root <file-tvu-qc> --swath-cruises <pre-qc-cruises.parquet>
+--data-root <checkout-with-data> --strict-output-root <new-validation-cells-dir>`.
+Overlapping JAMSTEC primary cells retain their depths, tiers and weights; the
+swath depths and cruise counts remain available for comparison. Outside those
+cells, the swath grid supplies the median across cruise medians, with the
+file-QC A/B/C tiers and weights. Legacy XYZ strict cells only fill remaining
+gaps and are excluded if the same cruise was decoded in swath.
+
+For singlebeam, link the new strict file to the worktree's unversioned strict MB
+input. Keep the original SB file cells and points read-only; reaggregate any
+file affected by the pole/antimeridian bin fix from its checked points in the
+worktree. Run `regional-quality --overwrite --reuse-crossovers` with the frozen
+training membership and existing crossover geometry, then `global-bias
+--skip-coverage` for the new strict MB reference. The global crossover events
+and NC time checks are independent of MB depth and can be linked read-only.
+Run `global-disposition --final-output-root <new-file-cells-dir-ending-in-_r3>`
+to apply the new biases to the crossover evidence and write final SB cells.
+
+```bash
+python -m ncei.trackline global-grid --round _r3 \
+  --strict-mb <new-strict-table.parquet> --final-sb <new-file-cells-dir-ending-in-_r3> \
+  --output-root <new-global-grid-dir-ending-in-_r3>
+```
+
+The grid uses positive, finite SB depths (and valid coordinates) after
+track disposition. Accepted-track rows that fail the last cell checks are
+recorded under `_diagnostics/rejected_sb_cells.parquet`, before aggregation.
+Strict MB takes precedence, SB fills the rest, and depths ≤200 m carry
+`vertical_datum_unharmonized`. No tide or sound-speed adjustment is added.
+
 ## Reuse the calculation functions
 
 Modules have descriptive names and can be imported normally:

@@ -60,7 +60,11 @@ from . import track_bias as SCRIPT23
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m ncei.trackline global-disposition", description=__doc__)
     parser.add_argument("--overwrite", action="store_true", help="replace only round-2 outputs")
-    return parser.parse_args(argv)
+    parser.add_argument("--final-output-root", type=Path, help="New final SB directory ending in _r3; use from an isolated worktree.")
+    args = parser.parse_args(argv)
+    if args.final_output_root is not None and (args.overwrite or not args.final_output_root.name.endswith("_r3")):
+        parser.error("--final-output-root requires a new _r3 directory and disallows --overwrite")
+    return args
 
 
 def load_track_universe() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -211,7 +215,7 @@ def build_quality() -> tuple[pd.DataFrame, pd.DataFrame]:
     return quality.sort_values(["branch", "track_id"]).reset_index(drop=True), reference
 
 
-def write_final_files(quality: pd.DataFrame) -> tuple[int, int, int]:
+def write_final_files(quality: pd.DataFrame, final_root: Path) -> tuple[int, int, int]:
     lookup = quality.set_index("track_id")
     n_files = n_rows = n_reverted = 0
     for path in sorted(ADJUSTED_ROOT.glob("*.parquet")):
@@ -226,13 +230,13 @@ def write_final_files(quality: pd.DataFrame) -> tuple[int, int, int]:
             frame["median_depth_m"] = frame["median_depth_m"] + float(frame["track_bias_m"].iloc[0])
             n_reverted += len(frame)
         frame["track_disposition"] = disposition
-        atomic_write_parquet(frame, FINAL_ROOT / path.name)
+        atomic_write_parquet(frame, final_root / path.name)
         n_files += 1
         n_rows += len(frame)
     return n_files, n_rows, n_reverted
 
 
-def build_controls() -> dict[str, dict[str, int]]:
+def build_controls(final_root: Path, *, positive_only: bool) -> dict[str, dict[str, int]]:
     tile_size, block_size, blocks_per_axis, training_blocks = SCRIPT23.read_nested_role_config()
     geometry = SCRIPT23.sb_geometry_in_tiles(tile_size)
     stats = {}
@@ -241,11 +245,13 @@ def build_controls() -> dict[str, dict[str, int]]:
             geometry, tile, tile_size, block_size, blocks_per_axis, training_blocks
         )
         final = SCRIPT23.filtered_depth_read(
-            FINAL_ROOT,
+            final_root,
             ["track_id", "cell_id", "lon_center", "lat_center", "median_depth_m", "track_disposition"],
             allowed,
         )
         final = final.loc[final["track_disposition"].ne("reject")]
+        if positive_only:
+            final = final.loc[np.isfinite(final.median_depth_m) & final.median_depth_m.gt(0)]
         sb = final.groupby("cell_id", as_index=False).agg(
             lon_center=("lon_center", "first"), lat_center=("lat_center", "first"),
             control_depth_m=("median_depth_m", "median"),
@@ -304,7 +310,7 @@ def fmt(value: float) -> str:
 def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict[str, dict[str, int]], product_meta: dict) -> None:
     counts = quality["disposition"].value_counts()
     lines = [
-        "# 全球单波束最终产品（r2）", "",
+        f"# 全球单波束最终产品（{product_meta['round']}）", "",
         f"生成时间：{product_meta['created_at']}  ",
         f"输入航迹清单 SHA-256：`{product_meta['input_manifest_sha256']}`", "",
         "## 全球处置结果", "",
@@ -332,7 +338,8 @@ def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict
         lines.append(f"| {tile} | {item['mb_rows']} | {item['sb_rows']} | {item['total_rows']} |")
     lines.extend([
         "", "## 下游使用", "",
-        "有严格多波束格子的地方使用严格多波束；其余位置读取 `ncei/derived/singlebeam/file_cells_1min_final_r2/`，并过滤 `track_disposition != 'reject'`。",
+        f"有严格多波束格子的地方使用严格多波束；其余位置读取 `{product_meta['output_paths'][1]}`，并过滤 `track_disposition != 'reject'`。"
+        + ("只使用有限正水深与合法分箱的格。" if product_meta["round"] == "r3" else ""),
         "最终格子产品没有删除任何输入行。`correct` 保留偏差改正，`revert_to_raw` 恢复原始深度，其他处置保留进入本阶段时的适用值；被拒航迹仍在产品内，供审计和重新判断。",
     ])
     atomic_write_text("\n".join(lines) + "\n", REPORT_PATH)
@@ -340,36 +347,48 @@ def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    r3 = args.final_output_root is not None
+    final_root = args.final_output_root.resolve() if r3 else FINAL_ROOT
+    round_name = "r3" if r3 else "r2"
     expected_controls = [CONTROL_ROOT / f"controls_mb_sb_final_{tile}.parquet" for tile in TILES]
     complete = (
         QUALITY_PATH.exists() and (QUALITY_ROOT / "six_region_validation.parquet").exists()
         and PRODUCT_MANIFEST_PATH.exists() and REPORT_PATH.exists()
-        and len(list(FINAL_ROOT.glob("*.parquet"))) == len(list(ADJUSTED_ROOT.glob("*.parquet")))
+        and len(list(final_root.glob("*.parquet"))) == len(list(ADJUSTED_ROOT.glob("*.parquet")))
         and all(path.exists() for path in expected_controls)
     )
-    if complete and not args.overwrite:
+    if complete and not args.overwrite and not r3:
         print("Global SB final r2 outputs already exist; no files changed.")
         return 0
-    if not args.overwrite and any([QUALITY_PATH.exists(), PRODUCT_MANIFEST_PATH.exists(), REPORT_PATH.exists(), FINAL_ROOT.exists()]):
-        raise SystemExit("Partial global SB final r2 outputs exist; inspect and rerun with --overwrite.")
+    if not args.overwrite and any([QUALITY_PATH.exists(), PRODUCT_MANIFEST_PATH.exists(), final_root.exists(), *(
+        [path.exists() for path in expected_controls] if r3 else [REPORT_PATH.exists()]
+    )]):
+        raise SystemExit(f"Global SB {round_name} outputs already exist; preserve them and inspect the run paths.")
     quality, reference = build_quality()
     atomic_write_parquet(quality, QUALITY_PATH)
-    n_files, n_rows, n_reverted = write_final_files(quality)
-    controls = build_controls()
+    n_files, n_rows, n_reverted = write_final_files(quality, final_root)
+    controls = build_controls(final_root, positive_only=r3)
     comparison = validate_regions(quality, reference)
     atomic_write_parquet(comparison, QUALITY_ROOT / "six_region_validation.parquet")
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = {
-        "name": "global_singlebeam_final_r2", "round": "r2", "created_at": created_at,
-        "created_by": f"{sys.executable} -m ncei.trackline global-disposition --overwrite",
+        "name": f"global_singlebeam_final_{round_name}", "round": round_name, "created_at": created_at,
+        "created_by": f"{sys.executable} -m ncei.trackline global-disposition" + (
+            f" --final-output-root {final_root}" if r3 else " --overwrite"
+        ),
         "input_manifest": str(MANIFEST_PATH), "input_manifest_sha256": sha256_file(MANIFEST_PATH),
         "source_paths": [str(BIAS_PATH), str(CROSSOVER_ROOT), str(ADJUSTED_ROOT), str(REGIONAL_QUALITY_ROOT)],
-        "output_paths": [str(QUALITY_PATH), str(FINAL_ROOT), str(CONTROL_ROOT / "controls_mb_sb_final_<tile>.parquet"), str(REPORT_PATH)],
+        "output_paths": [str(QUALITY_PATH), str(final_root), str(CONTROL_ROOT / "controls_mb_sb_final_<tile>.parquet"), str(REPORT_PATH)],
         "counts": {"quality_tracks": len(quality), "final_files": n_files, "final_rows": n_rows, "reverted_rows": n_reverted, "dispositions": quality["disposition"].value_counts().to_dict()},
         "threshold_rule": "event-wise 3 x per-10-degree-tile crossover NMAD for tiles with >=100 selected-source events; otherwise PRD branch-pair fallback; reject when median(abs(post residual)/event threshold)>1",
         "depth_unit": "m, positive down", "randomness": "none", "gebco": "not used", "regional_mrar": "excluded",
     }
     write_report(quality, comparison, controls, manifest)
     write_product_manifest(PRODUCT_MANIFEST_PATH, manifest)
+    if r3:
+        write_product_manifest(final_root / "product_manifest.json", manifest | {
+            "round": "_r3",
+            "quality_sha256": sha256_file(QUALITY_PATH),
+        })
     print(f"Wrote {len(quality)} quality rows, {n_files} final files / {n_rows} cells; named validation passed.")
     return 0

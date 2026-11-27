@@ -365,10 +365,10 @@ def load_ncei_branch(branch: str, run_label: str, logger: logging.Logger) -> pd.
     return out.reset_index(drop=True)
 
 
-def load_jamstec_primary(run_label: str, logger: logging.Logger) -> pd.DataFrame:
-    if not JAMSTEC_PRIMARY_PATH.exists():
-        raise FileNotFoundError(f"JAMSTEC primary validation cells not found: {JAMSTEC_PRIMARY_PATH}")
-    names = schema_names(JAMSTEC_PRIMARY_PATH)
+def load_jamstec_primary(run_label: str, logger: logging.Logger, path: Path = JAMSTEC_PRIMARY_PATH) -> pd.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(f"JAMSTEC primary validation cells not found: {path}")
+    names = schema_names(path)
     depth_col = "ship_depth_m" if "ship_depth_m" in names else "median_depth_file_balanced"
     required = ["cell_id", "lon_bin", "lat_bin", "lon_center", "lat_center", depth_col, "quality_tier", "validation_weight"]
     optional = [
@@ -382,7 +382,7 @@ def load_jamstec_primary(run_label: str, logger: logging.Logger) -> pd.DataFrame
         "duplicate_ratio_cell",
     ]
     cols = required + [c for c in optional if c in names]
-    raw = pd.read_parquet(JAMSTEC_PRIMARY_PATH, columns=cols)
+    raw = pd.read_parquet(path, columns=cols)
     if "use_for_primary_validation" in raw.columns:
         raw = raw[raw["use_for_primary_validation"].fillna(False).astype(bool)].copy()
 
@@ -519,7 +519,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-label", choices=VALID_RUN_LABELS, default="sample")
     parser.add_argument("--confirm-full", action="store_true", help="Required when --run-label=full")
     parser.add_argument("--overwrite", action="store_true", help="Replace existing Step 07B outputs")
+    parser.add_argument("--swath-qc-root", type=Path, help="Build a new strict MB product with the file QC grid.")
+    parser.add_argument("--strict-output-root", type=Path, help="New strict MB product directory for --swath-qc-root.")
+    parser.add_argument("--swath-cruises", type=Path, help="Pre-QC swath cruise ledger for source deduplication.")
+    parser.add_argument("--data-root", type=Path, default=REPO_ROOT, help="Data checkout for the new strict MB product.")
     args = parser.parse_args(argv)
+    if any((args.swath_qc_root, args.strict_output_root, args.swath_cruises)):
+        if not all((args.swath_qc_root, args.strict_output_root, args.swath_cruises)) or args.overwrite:
+            parser.error("provide --swath-qc-root, --strict-output-root and --swath-cruises together, without --overwrite")
+        from .validation_swath import build_and_write
+
+        return build_and_write(args)
 
     paths = output_paths(args.run_label)
     logger = setup_logging(paths["log"], "ncei_build_validation_cells")

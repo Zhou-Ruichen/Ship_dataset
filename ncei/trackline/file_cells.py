@@ -148,8 +148,8 @@ def compose_output_path(branch: str, track_id: str, source_tag: str) -> Path:
 # Per `.trellis/spec/backend/pipeline-design-decisions.md` §4 + the
 # `data-contracts.md` File-cell table contract:
 #
-#   lon_bin = floor((lon + 180) / cell_deg)   → range [0, 21600]
-#   lat_bin = floor((lat + 90)  / cell_deg)   → range [0, 10800]
+#   lon_bin = floor((lon + 180) / cell_deg)   → range [0, 21599], +180° wraps to 0
+#   lat_bin = floor((lat + 90)  / cell_deg)   → range [0, 10799], +90° uses 10799
 #   cell_id = f"1min_{lat_bin}_{lon_bin}"
 #   lon_center = -180 + (lon_bin + 0.5) * cell_deg
 #   lat_center =  -90 + (lat_bin + 0.5) * cell_deg
@@ -160,8 +160,7 @@ def compose_output_path(branch: str, track_id: str, source_tag: str) -> Path:
 # (`ncei/docs/step04_aggregation_design_audit.md` §4.1 explicit note).
 #
 # Integer cell-key packing: both bins are already non-negative; multiply
-# lat by the lon bin span (21,601 to leave room for the +180° endpoint
-# rounding edge) and add lon. Round-trips losslessly.
+# lat by the legacy lon bin span (21,601) and add lon. Round-trips losslessly.
 
 
 # ---------------------------------------------------------------------------

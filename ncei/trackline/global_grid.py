@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the immutable round-2 merged global 1-arcminute ship grid.
+"""Build an immutable merged global 1-arcminute ship grid.
 
 Run from the repository root with the analysis environment. Strict multibeam
 wins wherever present; non-rejected final singlebeam fills other cells.
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,13 +22,12 @@ import pyarrow.dataset as ds
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-from _common.file_io import atomic_write_text
+from _common.file_io import atomic_write_parquet, atomic_write_text
 from _common.io_manifest import sha256_file, write_product_manifest
 NCEI_ROOT = REPO_ROOT / "ncei"
 MB_PATH = NCEI_ROOT / "derived/validation_cells_1min/strict_primary_multibeam_cells.parquet"
 SB_ROOT = NCEI_ROOT / "derived/singlebeam/file_cells_1min_final_r2"
 OUTPUT_ROOT = NCEI_ROOT / "derived/global_grid_1min_r2"
-MANIFEST_PATH = OUTPUT_ROOT / "product_manifest.json"
 REPORT_PATH = NCEI_ROOT / "docs/step10_global_sb_products_report.md"
 ROUND = "_r2"
 SPOT_SEED = 20260903
@@ -34,21 +35,24 @@ OUTPUT_COLUMNS = [
     "cell_id", "lon_bin", "lat_bin", "lon_center", "lat_center", "depth_m",
     "source_layer", "sb_median_depth_m", "n_tracks_sb", "round",
 ]
+R3_MB_COLUMNS = [
+    "source_provider", "ncei_swath_median_depth_m", "n_cruises_ncei_swath", "vertical_datum_unharmonized",
+]
 
 
-def load_inputs() -> tuple[pd.DataFrame, pd.DataFrame, list[Path]]:
+def load_inputs(mb_path: Path, sb_root: Path, *, r3: bool) -> tuple[pd.DataFrame, pd.DataFrame, list[Path]]:
     mb = pd.read_parquet(
-        MB_PATH,
+        mb_path,
         columns=[
             "cell_id", "lon_bin", "lat_bin", "lon_center", "lat_center",
-            "representative_depth_m",
+            "representative_depth_m", *(R3_MB_COLUMNS if r3 else []),
         ],
     )
     if mb["cell_id"].duplicated().any():
         raise AssertionError("strict MB cell_id is not unique")
-    sb_files = sorted(SB_ROOT.glob("*.parquet"))
+    sb_files = sorted(sb_root.glob("*.parquet"))
     if not sb_files:
-        raise FileNotFoundError(f"no final SB parquet files under {SB_ROOT}")
+        raise FileNotFoundError(f"no final SB parquet files under {sb_root}")
     sb = ds.dataset([str(path) for path in sb_files], format="parquet").to_table(
         columns=[
             "track_id", "cell_id", "lon_bin", "lat_bin", "lon_center",
@@ -60,9 +64,24 @@ def load_inputs() -> tuple[pd.DataFrame, pd.DataFrame, list[Path]]:
     if not np.isfinite(mb["representative_depth_m"]).all():
         raise AssertionError("strict MB contains non-finite representative depth")
     accepted = sb.loc[sb["track_disposition"].ne("reject")].copy()
-    if not np.isfinite(accepted["median_depth_m"]).all():
+    if not r3 and not np.isfinite(accepted["median_depth_m"]).all():
         raise AssertionError("accepted final SB contains non-finite median depth")
     return mb, accepted, sb_files
+
+
+def valid_bins(frame: pd.DataFrame) -> pd.Series:
+    return frame.lon_bin.between(0, 21599) & frame.lat_bin.between(0, 10799)
+
+
+def positive_sb_cells(sb: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    reason = np.select(
+        [~valid_bins(sb), ~np.isfinite(sb.median_depth_m), sb.median_depth_m.le(0)],
+        ["out_of_range_bin", "nonfinite_final_depth", "nonpositive_final_depth"],
+        default="",
+    )
+    kept = reason == ""
+    removed = sb.loc[~kept].assign(removal_reason=reason[~kept])
+    return sb.loc[kept], removed
 
 
 def aggregate_sb(sb: pd.DataFrame) -> pd.DataFrame:
@@ -80,7 +99,7 @@ def aggregate_sb(sb: pd.DataFrame) -> pd.DataFrame:
     return summary.drop(columns=["n_lon_bin", "n_lat_bin", "n_lon_center", "n_lat_center"])
 
 
-def merge_layers(mb: pd.DataFrame, sb: pd.DataFrame) -> pd.DataFrame:
+def merge_layers(mb: pd.DataFrame, sb: pd.DataFrame, *, round_label: str = ROUND) -> pd.DataFrame:
     mb = mb.rename(columns={
         "lon_bin": "mb_lon_bin", "lat_bin": "mb_lat_bin",
         "lon_center": "mb_lon_center", "lat_center": "mb_lat_center",
@@ -110,11 +129,17 @@ def merge_layers(mb: pd.DataFrame, sb: pd.DataFrame) -> pd.DataFrame:
         "source_layer": np.where(has_mb, "multibeam_strict", "singlebeam_final"),
         "sb_median_depth_m": merged["sb_median_depth_m"].astype(float),
         "n_tracks_sb": merged["n_tracks_sb"].astype("Int64"),
-        "round": ROUND,
+        "round": round_label,
     })
     if out["cell_id"].duplicated().any() or not np.isfinite(out["depth_m"]).all():
         raise AssertionError("merged grid has duplicate cells or non-finite primary depths")
-    return out[OUTPUT_COLUMNS]
+    if round_label == "_r3":
+        out["source_provider"] = merged.source_provider.fillna("ncei_singlebeam")
+        out["ncei_swath_median_depth_m"] = merged.ncei_swath_median_depth_m
+        out["n_cruises_ncei_swath"] = merged.n_cruises_ncei_swath.astype("Int64")
+        out["is_shallow"] = out.depth_m.le(200)
+        out["vertical_datum_unharmonized"] = out.is_shallow | merged.vertical_datum_unharmonized.eq(True)
+    return out
 
 
 def spot_checks(grid: pd.DataFrame, mb: pd.DataFrame) -> dict[str, list[dict]]:
@@ -150,15 +175,15 @@ def spot_checks(grid: pd.DataFrame, mb: pd.DataFrame) -> dict[str, list[dict]]:
     return records
 
 
-def write_partitions(grid: pd.DataFrame) -> dict[int, int]:
+def write_partitions(grid: pd.DataFrame, output: Path) -> dict[int, int]:
     bands = np.floor(grid["lat_center"].to_numpy(dtype=float) / 10.0).astype(int) * 10
     bands = np.clip(bands, -90, 80)
     grid = grid.assign(lat_band_10deg=bands)
     counts = {}
     for band, part in grid.groupby("lat_band_10deg", sort=True):
-        path = OUTPUT_ROOT / f"lat_band_10deg={int(band)}" / "part-00000.parquet"
+        path = output / f"lat_band_10deg={int(band)}" / "part-00000.parquet"
         path.parent.mkdir(parents=True, exist_ok=False)
-        part[OUTPUT_COLUMNS].to_parquet(path, index=False, engine="pyarrow")
+        part[grid.columns.drop("lat_band_10deg")].to_parquet(path, index=False, engine="pyarrow")
         counts[int(band)] = len(part)
     return counts
 
@@ -187,29 +212,48 @@ def append_report(manifest: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argparse.ArgumentParser(prog="python -m ncei.trackline global-grid", description=__doc__).parse_args(argv)
-    if OUTPUT_ROOT.exists():
-        raise SystemExit(f"round output already exists; preserve it and use a new round: {OUTPUT_ROOT}")
-    mb, sb_rows, sb_files = load_inputs()
+    parser = argparse.ArgumentParser(prog="python -m ncei.trackline global-grid", description=__doc__)
+    parser.add_argument("--round", choices=("_r2", "_r3"), default=ROUND)
+    parser.add_argument("--strict-mb", type=Path)
+    parser.add_argument("--final-sb", type=Path)
+    parser.add_argument("--output-root", type=Path)
+    command_args = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(command_args)
+    r3 = args.round == "_r3"
+    paths = (args.strict_mb, args.final_sb, args.output_root)
+    if (r3 and not all(paths)) or (not r3 and any(paths)):
+        parser.error("provide --strict-mb, --final-sb and --output-root together with --round _r3")
+    mb_path, sb_root, output = tuple(path.resolve() for path in paths) if r3 else (MB_PATH, SB_ROOT, OUTPUT_ROOT)
+    if r3 and not output.name.endswith("_r3"):
+        parser.error("the new output directory name must end with _r3")
+    if output.exists():
+        raise SystemExit(f"round output already exists; preserve it and use a new round: {output}")
+    mb, sb_rows, sb_files = load_inputs(mb_path, sb_root, r3=r3)
+    if r3:
+        if not (valid_bins(mb) & mb.representative_depth_m.gt(0)).all():
+            raise ValueError("Strict MB must have legal bins and positive depths")
+        sb_rows, rejected = positive_sb_cells(sb_rows)
     sb = aggregate_sb(sb_rows)
-    grid = merge_layers(mb, sb)
+    grid = merge_layers(mb, sb, round_label=args.round)
     checks = spot_checks(grid, mb)
     expected_union = len(set(mb["cell_id"]) | set(sb["cell_id"]))
     if len(grid) != expected_union or int(grid["source_layer"].eq("multibeam_strict").sum()) != len(mb):
         raise AssertionError("merged row counts do not reconcile with the input union")
 
-    OUTPUT_ROOT.mkdir(parents=True, exist_ok=False)
-    band_counts = write_partitions(grid)
-    input_files = [MB_PATH, *sb_files]
+    output.mkdir(parents=True, exist_ok=False)
+    band_counts = write_partitions(grid, output)
+    if r3:
+        atomic_write_parquet(rejected, output / "_diagnostics/rejected_sb_cells.parquet")
+    input_files = [mb_path, *sb_files]
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = {
-        "name": "global_grid_1min_r2", "round": ROUND, "created_at": created_at,
-        "created_by": f"{sys.executable} -m ncei.trackline global-grid",
-        "source_paths": [str(MB_PATH), str(SB_ROOT)],
+        "name": f"global_grid_1min{args.round}", "round": args.round, "created_at": created_at,
+        "created_by": shlex.join([sys.executable, "-m", "ncei.trackline", "global-grid", *command_args]),
+        "source_paths": [str(mb_path), str(sb_root)],
         "input_file_counts": {"strict_multibeam": 1, "singlebeam_final": len(sb_files)},
         "input_sha256": {str(path): sha256_file(path) for path in input_files},
         "merge_rule": "strict multibeam wins; otherwise median non-reject final SB track cells; overlap SB median retained diagnostically; regional_mrar excluded",
-        "columns": OUTPUT_COLUMNS, "partitioning": "hive lat_band_10deg", "depth_unit": "m, positive down",
+        "columns": list(grid.columns), "partitioning": "hive lat_band_10deg", "depth_unit": "m, positive down",
         "counts": {
             "total_rows": len(grid),
             "multibeam_strict": int(grid["source_layer"].eq("multibeam_strict").sum()),
@@ -222,7 +266,18 @@ def main(argv: list[str] | None = None) -> int:
         "randomness": "fixed seed used only to select verification rows; product assembly is deterministic",
         "gebco": "not used", "regional_mrar": "excluded",
     }
-    append_report(manifest)
-    write_product_manifest(MANIFEST_PATH, manifest, ensure_ascii=False)
+    if r3:
+        manifest.update({
+            "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip(),
+            "source_provider_counts": grid.source_provider.value_counts().to_dict(),
+            "rejected_sb_file_cells": rejected.removal_reason.value_counts().to_dict(),
+        })
+        manifest["merge_rule"] = (
+            "strict multibeam wins; otherwise median of positive finite non-rejected final SB track cells "
+            "with legal bins; overlap SB median retained diagnostically; regional_mrar excluded"
+        )
+    else:
+        append_report(manifest)
+    write_product_manifest(output / "product_manifest.json", manifest, ensure_ascii=False)
     print(json.dumps(manifest["counts"], sort_keys=True))
     return 0
