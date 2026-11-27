@@ -259,4 +259,6 @@ JAMSTEC 与 swath 同格从 550,466 降至 539,439，超出 \(2\sqrt{2}\,\mathrm
 
 重建六区报告有一处内部冲突：规则说明和 `Named tracks` 后的文字仍描述旧顺序，表格已经更新。原件保留，不拼接两份报告。核对 `sb_track_quality_1min_r3/track_quality_lon021_lat010.parquet` 与 `sb_track_quality_global_r3/track_quality.parquet`：`elt18`、`elt19` 在该区域表均为 `reject`，全球表均为 `flag_large_unapplied_bias`。全球产品按全球表取数。
 
+**四棵固定工作树已移除。** 对照 `4905aaf` 中的原件后，只还原三份已保存的工作树改动。首版构建树另有 5,406 个数据文件与 data3 归档逐字节相同；与归档整理版不同的两份原始清单和两次交叉点跳过日志保存到主仓库 `ncei/derived/coverage_20261127/worktree_records/`。逐树检查固定提交和 `git status --porcelain -uall` 为空，再用不带 `--force` 的 `git worktree remove` 移除 `ship_r3_qc_6ff8ec1`、`ship_r3_build_35c4f0e`、`ship_r3_audit_5a680c7`、`ship_r3_rebuild_45a2f97`。四树移除前合计占用 1,017,692,160 字节；移除前后 data2 可用空间差为 +1,018,150,912 字节。主仓库、试点工作树和三棵 `ship_swath_rebuild_*` 工作树仍登记在册。
+
 **航次暂存目录。** 主线 `ncei.swath` 以 raw 和 `extraction_manifest.parquet` 识别源文件。新输出目录的 `pipeline.prepare_run` 会无条件调用 `exclusions.write_sensitivity`：它从 `_runs` 的诊断表取 11 个文件键，再读 `HNRO14RR/_staging` 生成敏感性声束表。完整保留该航次暂存目录（146 个文件，623,140,864 字节占用）。其余 93 个航次的 `_staging` 含 25,690 个普通 Parquet 文件，无硬链接共享，移除后 data2 可用字节从 4,146,390,220,800 增至 4,744,256,344,064，释放 **597,866,123,264 字节**。213 个航次提取清单、56 个同级 `file_cells_1min*` 条目及 `_runs` 保留；未动原始文件、r2、正式产品或首版归档。
