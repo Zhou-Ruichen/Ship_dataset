@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +22,7 @@ import pyarrow.dataset as ds
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 from _common.file_io import atomic_write_parquet, atomic_write_text
-from _common.io_manifest import sha256_file, write_product_manifest
+from _common.io_manifest import git_revision, require_durable_paths, sha256_files, write_product_manifest
 NCEI_ROOT = REPO_ROOT / "ncei"
 MB_PATH = NCEI_ROOT / "derived/validation_cells_1min/strict_primary_multibeam_cells.parquet"
 SB_ROOT = NCEI_ROOT / "derived/singlebeam/file_cells_1min_final_r2"
@@ -188,6 +187,13 @@ def write_partitions(grid: pd.DataFrame, output: Path) -> dict[int, int]:
     return counts
 
 
+def grid_output_files(output: Path, bands, *, r3: bool) -> list[Path]:
+    partitions = [output / f"lat_band_10deg={band}" / "part-00000.parquet" for band in bands]
+    if r3:
+        partitions.append(output / "_diagnostics/rejected_sb_cells.parquet")
+    return partitions
+
+
 def append_report(manifest: dict) -> None:
     heading = "## Global merged 1-arcminute grid r2"
     current = REPORT_PATH.read_text(encoding="utf-8")
@@ -217,8 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--strict-mb", type=Path)
     parser.add_argument("--final-sb", type=Path)
     parser.add_argument("--output-root", type=Path)
-    command_args = sys.argv[1:] if argv is None else argv
-    args = parser.parse_args(command_args)
+    args = parser.parse_args(argv)
     r3 = args.round == "_r3"
     paths = (args.strict_mb, args.final_sb, args.output_root)
     if (r3 and not all(paths)) or (not r3 and any(paths)):
@@ -228,7 +233,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("the new output directory name must end with _r3")
     if output.exists():
         raise SystemExit(f"round output already exists; preserve it and use a new round: {output}")
+    require_durable_paths(REPO_ROOT, [mb_path, sb_root, output])
     mb, sb_rows, sb_files = load_inputs(mb_path, sb_root, r3=r3)
+    require_durable_paths(REPO_ROOT, sb_files)
+    input_sha256 = sha256_files([mb_path, *sb_files])
+    code_commit = git_revision(REPO_ROOT)
     if r3:
         if not (valid_bins(mb) & mb.representative_depth_m.gt(0)).all():
             raise ValueError("Strict MB must have legal bins and positive depths")
@@ -244,14 +253,18 @@ def main(argv: list[str] | None = None) -> int:
     band_counts = write_partitions(grid, output)
     if r3:
         atomic_write_parquet(rejected, output / "_diagnostics/rejected_sb_cells.parquet")
-    input_files = [mb_path, *sb_files]
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    command_args = (["--round", args.round, "--strict-mb", str(mb_path), "--final-sb", str(sb_root),
+                     "--output-root", str(output)] if r3 else ["--round", args.round])
     manifest = {
         "name": f"global_grid_1min{args.round}", "round": args.round, "created_at": created_at,
         "created_by": shlex.join([sys.executable, "-m", "ncei.trackline", "global-grid", *command_args]),
+        "code_commit": code_commit,
         "source_paths": [str(mb_path), str(sb_root)],
+        "output_paths": [str(output)],
         "input_file_counts": {"strict_multibeam": 1, "singlebeam_final": len(sb_files)},
-        "input_sha256": {str(path): sha256_file(path) for path in input_files},
+        "input_sha256": input_sha256,
+        "output_sha256": sha256_files(grid_output_files(output, band_counts, r3=r3)),
         "merge_rule": "strict multibeam wins; otherwise median non-reject final SB track cells; overlap SB median retained diagnostically; regional_mrar excluded",
         "columns": list(grid.columns), "partitioning": "hive lat_band_10deg", "depth_unit": "m, positive down",
         "counts": {
@@ -268,7 +281,6 @@ def main(argv: list[str] | None = None) -> int:
     }
     if r3:
         manifest.update({
-            "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip(),
             "source_provider_counts": grid.source_provider.value_counts().to_dict(),
             "rejected_sb_file_cells": rejected.removal_reason.value_counts().to_dict(),
         })

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the round-2 global singlebeam disposition and final cell products.
+"""Build global singlebeam dispositions and final cell products.
 
 Run from the repository root. Existing manifests and derived products are
 read-only. This stage does not read GEBCO or downstream evaluation data.
@@ -8,7 +8,9 @@ read-only. This stage does not read GEBCO or downstream evaluation data.
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,20 +23,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 from _common.file_disposition import DispositionRule, apply_rules
 from _common.file_io import atomic_write_parquet, atomic_write_text
-from _common.io_manifest import sha256_file, write_product_manifest
+from _common.io_manifest import git_revision, primary_checkout, require_durable_paths, sha256_files, write_product_manifest
 from _common.singlebeam_bias import nmad
-NCEI_ROOT = REPO_ROOT / "ncei"
-MANIFEST_PATH = NCEI_ROOT / "manifests/trackline_source_manifest.parquet"
-BIAS_PATH = NCEI_ROOT / "derived/sb_track_bias_global/track_bias_summary.parquet"
-CROSSOVER_ROOT = NCEI_ROOT / "derived/global_sb_crossover_audit"
-ADJUSTED_ROOT = NCEI_ROOT / "derived/singlebeam/file_cells_1min_adjusted"
-QUALITY_ROOT = NCEI_ROOT / "derived/sb_track_quality_global"
-QUALITY_PATH = QUALITY_ROOT / "track_quality.parquet"
-FINAL_ROOT = NCEI_ROOT / "derived/singlebeam/file_cells_1min_final_r2"
-REGIONAL_QUALITY_ROOT = NCEI_ROOT / "derived/sb_track_quality_1min"
-CONTROL_ROOT = NCEI_ROOT / "derived/sb_track_bias_1min"
-REPORT_PATH = NCEI_ROOT / "docs/step10_global_sb_final_product_report.md"
-PRODUCT_MANIFEST_PATH = QUALITY_ROOT / "product_manifest.json"
 
 TILE_SIZE_DEG = 10.0
 MIN_TILE_EVENTS = 100
@@ -57,25 +47,98 @@ CONTROL_COLUMNS = ["cell_id", "lon_center", "lat_center", "control_depth_m", "co
 from . import disposition as SCRIPT28
 from . import track_bias as SCRIPT23
 
+
+@dataclass(frozen=True)
+class DispositionPaths:
+    manifest: Path
+    bias: Path
+    crossover: Path
+    raw: Path
+    adjusted: Path
+    regional: Path
+    controls: Path
+    nested_config: Path
+    quality: Path
+    report: Path
+
+    @classmethod
+    def under(cls, root: Path, *, r3: bool) -> DispositionPaths:
+        ncei = root / "ncei"
+        derived = ncei / "derived"
+        suffix = "_r3" if r3 else ""
+        quality = derived / f"sb_track_quality_global{suffix}"
+        controls = derived / f"sb_track_bias_1min{suffix}"
+        return cls(
+            ncei / "manifests/trackline_source_manifest.parquet",
+            derived / f"sb_track_bias_global{suffix}/track_bias_summary.parquet",
+            derived / "global_sb_crossover_audit",
+            derived / f"singlebeam/file_cells_1min{suffix}",
+            derived / f"singlebeam/file_cells_1min_adjusted{suffix}",
+            derived / f"sb_track_quality_1min{suffix}",
+            controls,
+            controls / SCRIPT23.NESTED_CONFIG_PATH.name if r3 else SCRIPT23.NESTED_CONFIG_PATH,
+            quality,
+            (quality / "reports/step10_global_sb_final_product_report_r3.md" if r3
+             else ncei / "docs/step10_global_sb_final_product_report.md"),
+        )
+
+    def source_paths(self) -> list[Path]:
+        return [self.manifest, self.bias, self.crossover, self.adjusted, self.regional,
+                self.raw, self.controls, self.nested_config]
+
+    def input_files(self) -> list[Path]:
+        return [self.manifest, self.bias, self.crossover / "crossovers.parquet", self.crossover / "nc_time_qc.parquet",
+                *self.adjusted.glob("*.parquet"), *self.raw.glob("*.parquet"), self.nested_config,
+                *(self.regional / f"track_quality_{tile}.parquet" for tile in TILES),
+                *(self.controls / f"controls_mb_only_{tile}.parquet" for tile in TILES)]
+
+    def final_controls(self) -> list[Path]:
+        return [self.controls / f"controls_mb_sb_final_{tile}.parquet" for tile in TILES]
+
+    def output_paths(self, final_root: Path) -> list[Path]:
+        return [self.quality / "track_quality.parquet", final_root, *self.final_controls(), self.report,
+                self.quality / "six_region_validation.parquet"]
+
+
+def disposition_provenance(paths: DispositionPaths, final_root: Path, code_commit: str,
+                           input_sha256: dict[str, str]) -> dict:
+    output_paths = paths.output_paths(final_root)
+    output_sha256 = sha256_files([path for path in output_paths if path != final_root] + list(final_root.glob("*.parquet")))
+    input_manifest, quality = str(paths.manifest.resolve()), str(output_paths[0].resolve())
+    return {
+        "code_commit": code_commit,
+        "input_manifest": input_manifest,
+        "input_manifest_sha256": input_sha256[input_manifest],
+        "source_paths": [str(path.resolve()) for path in paths.source_paths()],
+        "output_paths": [str(path.resolve()) for path in output_paths],
+        "input_sha256": input_sha256,
+        "output_sha256": output_sha256,
+        "quality_sha256": output_sha256[quality],
+    }
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m ncei.trackline global-disposition", description=__doc__)
     parser.add_argument("--overwrite", action="store_true", help="replace only round-2 outputs")
-    parser.add_argument("--final-output-root", type=Path, help="New final SB directory ending in _r3; use from an isolated worktree.")
+    parser.add_argument("--final-output-root", type=Path, help="New final SB directory ending in _r3.")
+    parser.add_argument("--data-root", type=Path, help="r3 data checkout; defaults to the primary Git checkout.")
     args = parser.parse_args(argv)
     if args.final_output_root is not None and (args.overwrite or not args.final_output_root.name.endswith("_r3")):
         parser.error("--final-output-root requires a new _r3 directory and disallows --overwrite")
+    if args.data_root is not None and args.final_output_root is None:
+        parser.error("--data-root requires --final-output-root")
     return args
 
 
-def load_track_universe() -> tuple[pd.DataFrame, pd.DataFrame]:
-    cells = ds.dataset(ADJUSTED_ROOT, format="parquet").to_table(
+def load_track_universe(paths: DispositionPaths) -> tuple[pd.DataFrame, pd.DataFrame]:
+    cells = ds.dataset(paths.adjusted, format="parquet").to_table(
         columns=["track_id", "source_type"]
     ).to_pandas().drop_duplicates()
     if cells["track_id"].duplicated().any():
         raise AssertionError("adjusted product must have one source identity per track")
     cells["track_id"] = cells["track_id"].astype(str)
 
-    manifest = pd.read_parquet(MANIFEST_PATH)
+    manifest = pd.read_parquet(paths.manifest)
     manifest = manifest.loc[manifest["instrument_class_pred"].eq("singlebeam")].copy()
     manifest["track_id"] = manifest["track_id"].astype(str)
     selected = manifest.merge(cells, on=["track_id", "source_type"], how="inner", validate="one_to_one")
@@ -86,7 +149,7 @@ def load_track_universe() -> tuple[pd.DataFrame, pd.DataFrame]:
     universe = pd.concat([selected, missing], ignore_index=True)
     if universe["track_id"].duplicated().any() or len(universe) != manifest["track_id"].nunique():
         raise AssertionError("global quality universe does not reconcile with manifest tracks")
-    cell_counts = ds.dataset(ADJUSTED_ROOT, format="parquet").to_table(
+    cell_counts = ds.dataset(paths.adjusted, format="parquet").to_table(
         columns=["track_id"]
     ).to_pandas()["track_id"].astype(str).value_counts()
     universe["n_cells"] = universe["track_id"].map(cell_counts).fillna(0).astype(np.int64)
@@ -149,28 +212,28 @@ def event_evidence(
     ).reset_index()
 
 
-def regional_hard_qc() -> tuple[set[str], pd.DataFrame]:
-    frames = [pd.read_parquet(REGIONAL_QUALITY_ROOT / f"track_quality_{tile}.parquet") for tile in TILES]
+def regional_hard_qc(root: Path) -> tuple[set[str], pd.DataFrame]:
+    frames = [pd.read_parquet(root / f"track_quality_{tile}.parquet") for tile in TILES]
     reference = pd.concat(frames, ignore_index=True)
     hard = reference.loc[reference["reason"].isin(["backward_time_steps", "zero_valid_depth_cells"]), "track_id"]
     return set(hard.astype(str)), reference
 
 
-def build_quality() -> tuple[pd.DataFrame, pd.DataFrame]:
-    universe, selected_cells = load_track_universe()
-    bias = pd.read_parquet(BIAS_PATH)
+def build_quality(paths: DispositionPaths) -> tuple[pd.DataFrame, pd.DataFrame]:
+    universe, selected_cells = load_track_universe(paths)
+    bias = pd.read_parquet(paths.bias)
     bias["track_id"] = bias["track_id"].astype(str)
     applied_bias = dict(zip(bias.loc[bias["applied"], "track_id"], bias.loc[bias["applied"], "bias_m"].astype(float)))
-    events = pd.read_parquet(CROSSOVER_ROOT / "crossovers.parquet")
+    events = pd.read_parquet(paths.crossover / "crossovers.parquet")
     selected_branch = dict(zip(
         selected_cells["track_id"],
         np.where(selected_cells["source_type"].eq("ncei_nc"), "nc", "xyz"),
     ))
     evidence = event_evidence(events, applied_bias, selected_branch)
-    qc = pd.read_parquet(CROSSOVER_ROOT / "nc_time_qc.parquet")
+    qc = pd.read_parquet(paths.crossover / "nc_time_qc.parquet")
     qc["track_id"] = qc["track_id"].astype(str)
     backward = dict(zip(qc["track_id"], qc["n_backward_steps"].astype(int)))
-    carried_hard_qc, reference = regional_hard_qc()
+    carried_hard_qc, reference = regional_hard_qc(paths.regional)
 
     quality = universe[[
         "track_id", "source_type", "source_completeness", "source_path", "source_archive", "survey_id", "n_cells"
@@ -215,10 +278,10 @@ def build_quality() -> tuple[pd.DataFrame, pd.DataFrame]:
     return quality.sort_values(["branch", "track_id"]).reset_index(drop=True), reference
 
 
-def write_final_files(quality: pd.DataFrame, final_root: Path) -> tuple[int, int, int]:
+def write_final_files(quality: pd.DataFrame, adjusted_root: Path, final_root: Path) -> tuple[int, int, int]:
     lookup = quality.set_index("track_id")
     n_files = n_rows = n_reverted = 0
-    for path in sorted(ADJUSTED_ROOT.glob("*.parquet")):
+    for path in sorted(adjusted_root.glob("*.parquet")):
         frame = pd.read_parquet(path)
         track_id = str(frame["track_id"].iloc[0])
         row = lookup.loc[track_id]
@@ -236,9 +299,9 @@ def write_final_files(quality: pd.DataFrame, final_root: Path) -> tuple[int, int
     return n_files, n_rows, n_reverted
 
 
-def build_controls(final_root: Path, *, positive_only: bool) -> dict[str, dict[str, int]]:
-    tile_size, block_size, blocks_per_axis, training_blocks = SCRIPT23.read_nested_role_config()
-    geometry = SCRIPT23.sb_geometry_in_tiles(tile_size)
+def build_controls(paths: DispositionPaths, final_root: Path, *, positive_only: bool) -> dict[str, dict[str, int]]:
+    tile_size, block_size, blocks_per_axis, training_blocks = SCRIPT23.read_nested_role_config(paths.nested_config)
+    geometry = SCRIPT23.sb_geometry_in_tiles(tile_size, sb_root=paths.raw)
     stats = {}
     for tile in TILES:
         allowed = SCRIPT23.select_sb_training_cells(
@@ -257,9 +320,9 @@ def build_controls(final_root: Path, *, positive_only: bool) -> dict[str, dict[s
             control_depth_m=("median_depth_m", "median"),
         )
         sb["control_source"] = "singlebeam_final"
-        mb = pd.read_parquet(CONTROL_ROOT / f"controls_mb_only_{tile}.parquet")[CONTROL_COLUMNS]
+        mb = pd.read_parquet(paths.controls / f"controls_mb_only_{tile}.parquet")[CONTROL_COLUMNS]
         controls = SCRIPT23.combine_controls(mb, sb[CONTROL_COLUMNS])
-        atomic_write_parquet(controls, CONTROL_ROOT / f"controls_mb_sb_final_{tile}.parquet")
+        atomic_write_parquet(controls, paths.controls / f"controls_mb_sb_final_{tile}.parquet")
         stats[tile] = {"mb_rows": len(mb), "sb_rows": len(sb), "total_rows": len(controls)}
     return stats
 
@@ -307,7 +370,8 @@ def fmt(value: float) -> str:
     return "NA" if pd.isna(value) else f"{value:.2f}"
 
 
-def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict[str, dict[str, int]], product_meta: dict) -> None:
+def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict[str, dict[str, int]],
+                 product_meta: dict, report_path: Path, final_root: Path) -> None:
     counts = quality["disposition"].value_counts()
     lines = [
         f"# 全球单波束最终产品（{product_meta['round']}）", "",
@@ -338,57 +402,61 @@ def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict
         lines.append(f"| {tile} | {item['mb_rows']} | {item['sb_rows']} | {item['total_rows']} |")
     lines.extend([
         "", "## 下游使用", "",
-        f"有严格多波束格子的地方使用严格多波束；其余位置读取 `{product_meta['output_paths'][1]}`，并过滤 `track_disposition != 'reject'`。"
-        + ("只使用有限正水深与合法分箱的格。" if product_meta["round"] == "r3" else ""),
+        f"有严格多波束格子的地方使用严格多波束；其余位置读取 `{final_root}`，并过滤 `track_disposition != 'reject'`。"
+        + ("只使用有限正水深与合法分箱的格。" if product_meta["round"] == "_r3" else ""),
         "最终格子产品没有删除任何输入行。`correct` 保留偏差改正，`revert_to_raw` 恢复原始深度，其他处置保留进入本阶段时的适用值；被拒航迹仍在产品内，供审计和重新判断。",
     ])
-    atomic_write_text("\n".join(lines) + "\n", REPORT_PATH)
+    atomic_write_text("\n".join(lines) + "\n", report_path)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     r3 = args.final_output_root is not None
-    final_root = args.final_output_root.resolve() if r3 else FINAL_ROOT
+    data_root = (args.data_root or primary_checkout(REPO_ROOT)).resolve() if r3 else REPO_ROOT
+    paths = DispositionPaths.under(data_root, r3=r3)
+    final_root = (args.final_output_root if r3 else data_root / "ncei/derived/singlebeam/file_cells_1min_final_r2").resolve()
     round_name = "r3" if r3 else "r2"
-    expected_controls = [CONTROL_ROOT / f"controls_mb_sb_final_{tile}.parquet" for tile in TILES]
+    quality_path = paths.quality / "track_quality.parquet"
+    comparison_path = paths.quality / "six_region_validation.parquet"
+    product_manifest_path = paths.quality / "product_manifest.json"
+    expected_controls = paths.final_controls()
     complete = (
-        QUALITY_PATH.exists() and (QUALITY_ROOT / "six_region_validation.parquet").exists()
-        and PRODUCT_MANIFEST_PATH.exists() and REPORT_PATH.exists()
-        and len(list(final_root.glob("*.parquet"))) == len(list(ADJUSTED_ROOT.glob("*.parquet")))
+        quality_path.exists() and comparison_path.exists()
+        and product_manifest_path.exists() and paths.report.exists()
+        and len(list(final_root.glob("*.parquet"))) == len(list(paths.adjusted.glob("*.parquet")))
         and all(path.exists() for path in expected_controls)
     )
     if complete and not args.overwrite and not r3:
         print("Global SB final r2 outputs already exist; no files changed.")
         return 0
-    if not args.overwrite and any([QUALITY_PATH.exists(), PRODUCT_MANIFEST_PATH.exists(), final_root.exists(), *(
-        [path.exists() for path in expected_controls] if r3 else [REPORT_PATH.exists()]
-    )]):
+    if not args.overwrite and any(path.exists() for path in
+                                  [*paths.output_paths(final_root), product_manifest_path]):
         raise SystemExit(f"Global SB {round_name} outputs already exist; preserve them and inspect the run paths.")
-    quality, reference = build_quality()
-    atomic_write_parquet(quality, QUALITY_PATH)
-    n_files, n_rows, n_reverted = write_final_files(quality, final_root)
-    controls = build_controls(final_root, positive_only=r3)
+    input_files = paths.input_files()
+    require_durable_paths(REPO_ROOT, [*paths.source_paths(), *input_files, *paths.output_paths(final_root)])
+    code_commit = git_revision(REPO_ROOT)
+    input_sha256 = sha256_files(input_files)
+    quality, reference = build_quality(paths)
+    atomic_write_parquet(quality, quality_path)
+    n_files, n_rows, n_reverted = write_final_files(quality, paths.adjusted, final_root)
+    controls = build_controls(paths, final_root, positive_only=r3)
     comparison = validate_regions(quality, reference)
-    atomic_write_parquet(comparison, QUALITY_ROOT / "six_region_validation.parquet")
+    atomic_write_parquet(comparison, comparison_path)
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    command_args = (["--data-root", str(data_root), "--final-output-root", str(final_root)]
+                    if r3 else ["--overwrite"] if args.overwrite else [])
     manifest = {
-        "name": f"global_singlebeam_final_{round_name}", "round": round_name, "created_at": created_at,
-        "created_by": f"{sys.executable} -m ncei.trackline global-disposition" + (
-            f" --final-output-root {final_root}" if r3 else " --overwrite"
-        ),
-        "input_manifest": str(MANIFEST_PATH), "input_manifest_sha256": sha256_file(MANIFEST_PATH),
-        "source_paths": [str(BIAS_PATH), str(CROSSOVER_ROOT), str(ADJUSTED_ROOT), str(REGIONAL_QUALITY_ROOT)],
-        "output_paths": [str(QUALITY_PATH), str(final_root), str(CONTROL_ROOT / "controls_mb_sb_final_<tile>.parquet"), str(REPORT_PATH)],
+        "name": f"global_singlebeam_final_{round_name}", "round": "_r3" if r3 else "r2", "created_at": created_at,
+        "created_by": shlex.join([sys.executable, "-m", "ncei.trackline", "global-disposition", *command_args]),
+        "input_manifest_sha256": input_sha256[str(paths.manifest.resolve())],
         "counts": {"quality_tracks": len(quality), "final_files": n_files, "final_rows": n_rows, "reverted_rows": n_reverted, "dispositions": quality["disposition"].value_counts().to_dict()},
         "threshold_rule": "event-wise 3 x per-10-degree-tile crossover NMAD for tiles with >=100 selected-source events; otherwise PRD branch-pair fallback; reject when median(abs(post residual)/event threshold)>1",
         "depth_unit": "m, positive down", "randomness": "none", "gebco": "not used", "regional_mrar": "excluded",
     }
-    write_report(quality, comparison, controls, manifest)
-    write_product_manifest(PRODUCT_MANIFEST_PATH, manifest)
+    write_report(quality, comparison, controls, manifest, paths.report, final_root)
+    manifest.update(disposition_provenance(paths, final_root, code_commit, input_sha256))
+    write_product_manifest(product_manifest_path, manifest)
     if r3:
-        write_product_manifest(final_root / "product_manifest.json", manifest | {
-            "round": "_r3",
-            "quality_sha256": sha256_file(QUALITY_PATH),
-        })
+        write_product_manifest(final_root / "product_manifest.json", manifest)
     print(f"Wrote {len(quality)} quality rows, {n_files} final files / {n_rows} cells; named validation passed.")
     return 0

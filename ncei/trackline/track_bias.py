@@ -88,8 +88,8 @@ def read_regions() -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
     return regions, role_by_region_cell
 
 
-def read_nested_role_config() -> tuple[float, float, int, set[tuple[int, int]]]:
-    with NESTED_CONFIG_PATH.open(encoding="utf-8") as stream:
+def read_nested_role_config(path: Path = NESTED_CONFIG_PATH) -> tuple[float, float, int, set[tuple[int, int]]]:
+    with path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
     candidate = config["candidate"]
     roles = config["nested_roles"]
@@ -118,8 +118,8 @@ def tile_bounds(tile: str, tile_size: float) -> tuple[float, float, float, float
     return west, west + tile_size, south, south + tile_size
 
 
-def sb_geometry_in_tiles(tile_size: float) -> pd.DataFrame:
-    dataset = ds.dataset(SB_ROOT, format="parquet")
+def sb_geometry_in_tiles(tile_size: float, *, sb_root: Path = SB_ROOT) -> pd.DataFrame:
+    dataset = ds.dataset(sb_root, format="parquet")
     predicate = None
     for tile in TILES:
         west, east, south, north = tile_bounds(tile, tile_size)

@@ -69,8 +69,15 @@ worktree. Run `regional-quality --overwrite --reuse-crossovers` with the frozen
 training membership and existing crossover geometry, then `global-bias
 --skip-coverage` for the new strict MB reference. The global crossover events
 and NC time checks are independent of MB depth and can be linked read-only.
-Run `global-disposition --final-output-root <new-file-cells-dir-ending-in-_r3>`
-to apply the new biases to the crossover evidence and write final SB cells.
+Before `global-disposition`, archive the worktree's raw and adjusted SB cell
+directories, `sb_track_bias_global`, `sb_track_quality_1min`, and
+`sb_track_bias_1min` under `ncei/derived/` in the primary checkout, each with
+the `_r3` suffix. Raw SB file cells go under `singlebeam/file_cells_1min_r3`;
+adjusted cells go under `singlebeam/file_cells_1min_adjusted_r3`. Copy the
+frozen `prospective_nested_ggm_selection.yaml` into `sb_track_bias_1min_r3`. Run
+`global-disposition --final-output-root <new-absolute-dir-ending-in-_r3>` to
+write final SB cells, `sb_track_quality_global_r3`, and the final regional
+controls. The primary checkout is the default `--data-root`.
 
 ```bash
 python -m ncei.trackline global-grid --round _r3 \
@@ -83,6 +90,9 @@ track disposition. Accepted-track rows that fail the last cell checks are
 recorded under `_diagnostics/rejected_sb_cells.parquet`, before aggregation.
 Strict MB takes precedence, SB fills the rest, and depths ≤200 m carry
 `vertical_datum_unharmonized`. No tide or sound-speed adjustment is added.
+Both commands record the execution commit and SHA-256 of their inputs and
+outputs. Use product paths in the primary checkout or another durable data
+root, not paths stored only in a linked worktree.
 
 ## Reuse the calculation functions
 
