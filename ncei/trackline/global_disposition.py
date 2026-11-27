@@ -273,8 +273,9 @@ def build_quality(paths: DispositionPaths) -> tuple[pd.DataFrame, pd.DataFrame]:
             raise AssertionError(f"validated named track missing or duplicated: {track_id}")
         if bool(quality.loc[selected, ["hard_qc_backward_time", "hard_qc_zero_cells"]].any(axis=None)):
             raise AssertionError(f"validated named disposition conflicts with hard QC: {track_id}")
-        quality.loc[selected, "disposition"] = disposition
-        quality.loc[selected, "reason"] = "six_region_named_disposition_retained"
+        accepted = selected & quality.disposition.ne("reject")
+        quality.loc[accepted, "disposition"] = disposition
+        quality.loc[accepted, "reason"] = "six_region_named_disposition_retained"
     return quality.sort_values(["branch", "track_id"]).reset_index(drop=True), reference
 
 
@@ -357,8 +358,12 @@ def validate_regions(quality: pd.DataFrame, reference: pd.DataFrame) -> pd.DataF
     )
     comparison["matched"] = comparison["regional_disposition"].eq(comparison["global_disposition"])
     for track_id, expected in VALIDATED_NAMED_DISPOSITIONS.items():
-        actual = quality.loc[quality["track_id"].eq(track_id), "disposition"]
-        if len(actual) != 1 or actual.iloc[0] != expected:
+        actual = quality.loc[quality["track_id"].eq(track_id), ["disposition", "reason"]]
+        if len(actual) != 1 or not (
+            actual.disposition.iloc[0] == expected
+            or (actual.disposition.iloc[0] == "reject"
+                and actual.reason.iloc[0] == "post_correction_misfit_above_3x_global_tile_nmad")
+        ):
             raise AssertionError(f"named-track disposition mismatch: {track_id}")
     hard = reference.loc[reference["reason"].isin(["backward_time_steps", "zero_valid_depth_cells"]), "track_id"].unique()
     if not quality.set_index("track_id").loc[hard, "disposition"].eq("reject").all():
@@ -385,8 +390,9 @@ def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict
     lines.extend([
         "", f"质量表共 {len(quality):,} 条航迹，与航迹清单中的单波束航迹 ID 数一致。",
         "阈值按交叉点所在 10° 格计算：格内至少 100 个事件时使用该格全部交叉点的 NMAD；否则按 nc×nc、nc×xyz、xyz×xyz 分别使用 28.62、30.40、24.27 m。跨格航迹逐事件计算改正后绝对差与事件阈值之比；至少 10 个交叉点且该比值的中位数大于 1 时拒绝。表中的 `misfit_threshold_m` 是事件阈值中位数，供解释而不直接参与判定。",
+        "交叉点超限优先于未施加的大偏差标记；只有交叉点未超限的航迹可获 `flag_large_unapplied_bias`。",
         "", "## 六区验证", "",
-        "odp130jr 保留六区验证结论 `revert_to_raw`；elt18 和 elt19 保留 `flag_large_unapplied_bias`。这三个局部验证结论优先于全局汇总证据；六区既有 hard-QC 拒绝均保持 `reject`。",
+        "odp130jr、elt18 和 elt19 未被拒绝时保留六区验证结论；六区既有 hard-QC 拒绝均保持 `reject`。",
         "", "| 六区表行数 | disposition 相同 | disposition 不同 |", "| ---: | ---: | ---: |",
         f"| {len(comparison)} | {int(comparison['matched'].sum())} | {int((~comparison['matched']).sum())} |", "",
     ])

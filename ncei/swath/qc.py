@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from _common.file_io import atomic_write_parquet
-from _common.io_manifest import sha256_file, write_product_manifest
+from _common.io_manifest import sha256_file, sha256_files, write_product_manifest
 from _common.overlap_residuals import nmad, safe_rmse
 
 from . import qc_evidence, qc_products
@@ -33,6 +33,8 @@ def add_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--max-rounds", type=int, help="Maximum decision rounds.")
     command.add_argument("--exclude-files", type=Path, help="File mode: TSV keyed by cruise and filekey.")
     command.add_argument("--exclude-file-cells", type=Path, help="File mode: Parquet keyed by cruise, filekey and cell_id.")
+    command.add_argument("--exclude-cruise-files", type=Path,
+                         help="File mode: TSV listing every file of each excluded cruise, with a reason code.")
 
 
 def evaluate_round(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, *, file_cells: bool):
@@ -114,16 +116,27 @@ def run(args: argparse.Namespace) -> int:
 
     file_cells = args.unit == "file"
     exclusion_paths = [path for path in (args.exclude_files, args.exclude_file_cells) if path is not None]
-    if exclusion_paths and not file_cells:
-        raise ValueError("Navigation exclusions require --unit file")
+    if (exclusion_paths or args.exclude_cruise_files) and not file_cells:
+        raise ValueError("File exclusions require --unit file")
+    cruise_exclusion = args.exclude_cruise_files
+    cruise_reason = qc_products.cruise_file_exclusion_reason(root, cruise_exclusion) if cruise_exclusion else None
     cells, units, cruise_names = qc_products.read_swath(root, file_cells=file_cells, include_cell_iqr=use_cell_iqr)
     n_input_before_navigation = len(cells)
     if exclusion_paths:
-        cells, navigation = qc_products.apply_navigation_exclusions(
+        cells, navigation = qc_products.apply_file_exclusions(
             cells, units, args.exclude_files, args.exclude_file_cells
         )
         atomic_write_parquet(navigation, output / "navigation_removed_cells.parquet")
         print(f"Navigation: excluded {len(navigation):,} file-cell rows before comparisons", flush=True)
+    n_navigation_removed = n_input_before_navigation - len(cells)
+    n_cruise_removed = 0
+    if cruise_exclusion:
+        cells, removed_cruise = qc_products.apply_file_exclusions(
+            cells, units, cruise_exclusion, None, reason=cruise_reason, allow_empty=True
+        )
+        n_cruise_removed = len(removed_cruise)
+        atomic_write_parquet(removed_cruise, output / "cruise_removed_cells.parquet")
+        print(f"Cruise exclusions: excluded {n_cruise_removed:,} file-cell rows before comparisons", flush=True)
     units = qc_products.add_source_metadata(root, units, file_cells=file_cells)
     jamstec = qc_products.read_jamstec(reference_path)
     print(f"{args.unit}: {cells.unit.nunique():,} units; {len(cells):,} {args.unit}-cell rows", flush=True)
@@ -183,6 +196,11 @@ def run(args: argparse.Namespace) -> int:
     n_cruise_cells, n_combined_cells = qc_products.write_grids(
         retained, units, cruise_names, output, config, file_cells=file_cells,
     )
+    direct_inputs = [config_path, reference_path, *exclusion_paths]
+    if (root / "files.parquet").is_file():
+        direct_inputs.append(root / "files.parquet")
+    if cruise_exclusion:
+        direct_inputs.append(cruise_exclusion)
     write_product_manifest(output / "run_parameters.json", {
         "input_root": str(root), "jamstec_reference": str(reference_path), "unit": args.unit,
         "policy": args.rule, "config_path": str(config_path),
@@ -190,8 +208,11 @@ def run(args: argparse.Namespace) -> int:
         "effective_config": config,
         "code_commit": code_commit,
         "navigation_exclusion_inputs_sha256": {str(path.resolve()): sha256_file(path) for path in exclusion_paths},
+        "input_sha256": sha256_files(direct_inputs),
+        "output_sha256": sha256_files([output / "combined_cells_1min.parquet"]),
         "n_input_cells_before_navigation": n_input_before_navigation,
-        "n_navigation_removed_cells": n_input_before_navigation - len(cells),
+        "n_navigation_removed_cells": n_navigation_removed,
+        "n_cruise_excluded_cells": n_cruise_removed,
         "stop_reason": status, "n_rounds": number, "n_input_cells": len(cells),
         "n_retained_input_cells": len(retained), "n_retained_cruise_cells": n_cruise_cells,
         "n_combined_cells": n_combined_cells,

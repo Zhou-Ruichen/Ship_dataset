@@ -13,13 +13,7 @@ per region in this order:
 1. ``reject`` (hard QC) if the track has backward nc time steps (full-track
    QC from the step09 crossover audit) or zero valid depth cells (zero rows
    in ``file_cells_1min`` inside the region tile).
-2. ``flag_large_unapplied_bias`` (elt18 pattern) if step23 refused the bias
-   (``not_significant``) but the crossover evidence shows a consistent large
-   offset: |candidate| >= 200 m, n_crossovers >= 10, the track's crossover
-   median signed difference has the same sign and |.| >= 200 m. These tracks
-   are neither corrected nor rejected here; they wait for the second-round
-   decision.
-3. ``reject`` (misfit) if n_crossovers >= 10 AND the post-correction
+2. ``reject`` (misfit) if n_crossovers >= 10 AND the post-correction
    per-track median |crossover diff| > 3 x the regional crossover NMAD
    (NMAD of the region's raw crossover ``diff_m`` values over all events).
    PRD clause (c) (pre-correction scatter the correction does not reduce
@@ -27,6 +21,11 @@ per region in this order:
    correction fails to bring it below the threshold has post > threshold;
    the n >= 10 evidence floor applies to both clauses because "absence of
    evidence is not rejection".
+3. ``flag_large_unapplied_bias`` (elt18 pattern) if the track passes the
+   crossover test, step23 refused the bias (``not_significant``), and the
+   evidence shows a consistent large offset: |candidate| >= 200 m,
+   n_crossovers >= 10, and the signed crossover median has the same sign
+   and |.| >= 200 m.
 4. ``revert_to_raw`` if step23 applied a correction but the post-correction
    misfit is worse than the raw misfit (odp130jr pattern).
 5. ``correct`` if step23 applied and the misfit improves or stays low.
@@ -265,6 +264,7 @@ HARD_QC_RULES = (
 
 def crossover_disposition_rules(applied_col, gate_col, bias_col, above_threshold, threshold_reason):
     return (
+        DispositionRule("reject", above_threshold, threshold_reason),
         DispositionRule(
             "flag_large_unapplied_bias",
             lambda row: elt18_pattern(
@@ -273,7 +273,6 @@ def crossover_disposition_rules(applied_col, gate_col, bias_col, above_threshold
             ),
             "large_refused_bias_crossover_consistent",
         ),
-        DispositionRule("reject", above_threshold, threshold_reason),
         DispositionRule(
             "revert_to_raw",
             lambda row: bool(row[applied_col])

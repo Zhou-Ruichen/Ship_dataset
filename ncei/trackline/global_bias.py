@@ -22,7 +22,7 @@ import pyarrow.dataset as ds
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 from _common.file_io import atomic_write_parquet
-from _common.io_manifest import write_product_manifest
+from _common.io_manifest import git_revision, require_durable_paths, sha256_files, write_product_manifest
 NCEI_ROOT = REPO_ROOT / "ncei"
 from _common.singlebeam_bias import bias_decision
 MANIFEST_PATH = NCEI_ROOT / "manifests/trackline_source_manifest.parquet"
@@ -58,7 +58,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="replace only this script's global outputs",
     )
     parser.add_argument("--skip-coverage", action="store_true", help="Write bias and adjusted cells without legacy coverage figures.")
-    return parser.parse_args(argv)
+    parser.add_argument("--round", choices=("_r2", "_r3"), default="_r2")
+    args = parser.parse_args(argv)
+    if args.round == "_r3" and (not args.skip_coverage or args.overwrite or
+                               not all(path.resolve().name.endswith("_r3") for path in (BIAS_ROOT, ADJUSTED_ROOT))):
+        parser.error("--round _r3 requires new round-suffixed output roots, --skip-coverage, and no --overwrite")
+    return args
 
 
 def read_inputs() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -228,7 +233,7 @@ def build_coverage(sb: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def write_manifest(biases: pd.DataFrame, n_files: int, n_rows: int, *, skip_coverage: bool) -> None:
+def write_manifest(biases: pd.DataFrame, n_files: int, n_rows: int, *, skip_coverage: bool, round_label: str) -> None:
     payload = {
         "name": "global_singlebeam_track_bias_and_adjusted_cells",
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -244,11 +249,26 @@ def write_manifest(biases: pd.DataFrame, n_files: int, n_rows: int, *, skip_cove
         "gebco": "not used",
         "randomness": "none",
     }
+    if round_label == "_r3":
+        payload.update({
+            "round": round_label,
+            "created_by": f"{sys.executable} -m ncei.trackline global-bias --round _r3 --skip-coverage",
+            "code_commit": git_revision(REPO_ROOT),
+            "source_paths": [str(path.resolve()) for path in (MANIFEST_PATH, SB_ROOT, MB_STRICT_PATH)],
+            "output_paths": [str(path.resolve()) for path in (BIAS_PATH, ADJUSTED_ROOT)],
+            "input_sha256": sha256_files([MANIFEST_PATH, MB_STRICT_PATH, *SB_ROOT.glob("*.parquet")]),
+            "output_sha256": sha256_files([BIAS_PATH, *ADJUSTED_ROOT.glob("*.parquet")]),
+        })
     write_product_manifest(PRODUCT_MANIFEST_PATH, payload)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.round == "_r3":
+        require_durable_paths(REPO_ROOT, [MANIFEST_PATH, MB_STRICT_PATH, SB_ROOT, *SB_ROOT.glob("*.parquet"),
+                                         BIAS_PATH, ADJUSTED_ROOT])
+        if BIAS_PATH.exists() or PRODUCT_MANIFEST_PATH.exists() or any(ADJUSTED_ROOT.glob("*.parquet")):
+            raise FileExistsError("Global SB r3 bias outputs already exist; preserve them before rebuilding.")
     if BIAS_PATH.exists() and PRODUCT_MANIFEST_PATH.exists() and not args.overwrite:
         print("Global SB bias outputs already exist; no files changed.")
         return 0
@@ -260,6 +280,6 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_coverage:
         coverage = build_coverage(sb)
         atomic_write_parquet(coverage, COVERAGE_STATS_PATH)
-    write_manifest(biases, n_files, n_rows, skip_coverage=args.skip_coverage)
+    write_manifest(biases, n_files, n_rows, skip_coverage=args.skip_coverage, round_label=args.round)
     print(f"Wrote {len(biases)} bias rows, {n_files} adjusted files / {n_rows} cells.")
     return 0

@@ -305,6 +305,10 @@ File mode can apply `--exclude-files` (TSV: `cruise`, `filekey`) and
 leave-one-cruise-out comparisons. The output `navigation_removed_cells.parquet`
 records these removals separately from the depth QC, and `run_parameters.json`
 records the exclusion input hashes.
+`--exclude-cruise-files` accepts a TSV with `cruise`, `filekey` and `reason`,
+including files with zero cells. The file list must match the source ledger
+for each excluded cruise. `cruise_removed_cells.parquet` records the affected
+cells, which never contribute to the leave-one-cruise-out reference.
 
 The residual is the unit's positive-down median depth minus the reference
 depth in the same 1′ cell. For each other NCEI cruise, take the equally

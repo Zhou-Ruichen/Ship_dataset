@@ -41,9 +41,32 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
             file_cells = Path(temporary) / "cells.parquet"
             files.write_text("cruise\tfilekey\nA\t00a\n")
             pd.DataFrame({"cruise": ["A"], "filekey": ["00b"], "cell_id": ["1min_0_1"]}).to_parquet(file_cells)
-            retained, removed = qc_products.apply_navigation_exclusions(cells, units, files, file_cells)
+            retained, removed = qc_products.apply_file_exclusions(cells, units, files, file_cells)
         self.assertEqual(retained.index.tolist(), [2, 3])
         self.assertEqual(removed.removal_reason.tolist(), ["navigation_file", "navigation_file_cell"])
+
+    def test_cruise_exclusion_is_complete_and_leaves_no_reference_cells(self):
+        cells = pd.DataFrame({"unit": [0, 1, 2], "cruise": [0, 1, 2], "cell": 1,
+                              "depth_m": [1800.0, 450.0, 451.0], "n_points": 20})
+        units = pd.DataFrame({"cruise_id": ["A", "B", "C"], "unit_id": ["a1", "b1", "c1"]})
+        units.index.name = "unit"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pd.DataFrame({"cruise": ["A", "A", "B", "C"],
+                          "filekey": ["a1", "a2", "b1", "c1"]}).to_parquet(root / "files.parquet")
+            files = root / "exclude.tsv"
+            header = "cruise\tfilekey\treason\n"
+            files.write_text(header + "A\ta1\tlate_return_bottom_detection\n")
+            with self.assertRaisesRegex(ValueError, "complete source file manifest"):
+                qc_products.cruise_file_exclusion_reason(root, files)
+            files.write_text(header + "A\ta1\tlate_return_bottom_detection\nA\ta2\tlate_return_bottom_detection\n")
+            reason = qc_products.cruise_file_exclusion_reason(root, files)
+            retained, removed = qc_products.apply_file_exclusions(
+                cells, units, files, None, reason=reason, allow_empty=True
+            )
+        self.assertEqual(removed.removal_reason.tolist(), ["late_return_bottom_detection"])
+        np.testing.assert_array_equal(retained.unit, [1, 2])
+        self.assertTrue(qc_evidence.cross_cruise_residuals(retained, 2, file_cells=True).loo_residual_m.isna().all())
 
     def test_rules_evaluate_thresholds_and_jamstec_only_review(self):
         evidence = pd.DataFrame({

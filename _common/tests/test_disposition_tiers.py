@@ -4,9 +4,20 @@ import pandas as pd
 
 from _common.cell_tiers import classify_tiers
 from _common.file_disposition import DispositionRule, apply_priority_action, apply_rules
+from ncei.trackline.disposition import disposition_row
 
 
 class DispositionTierTest(unittest.TestCase):
+    def test_crossover_rejection_precedes_large_unapplied_bias(self):
+        row = pd.Series({
+            "hard_qc_backward_time": False, "hard_qc_zero_cells": False,
+            "step23_applied": False, "step23_gate_reason": "not_significant", "step23_candidate_bias_m": -630.0,
+            "n_crossovers": 230, "crossover_median_signed_diff_m": -260.0,
+            "crossover_post_median_abs_diff_m": 400.0,
+        })
+        self.assertEqual(disposition_row(row, 300.0), ("reject", "post_correction_misfit_above_3x_region_nmad"))
+        self.assertEqual(disposition_row(row, 400.0), ("flag_large_unapplied_bias", "large_refused_bias_crossover_consistent"))
+
     def test_first_match_and_priority(self):
         evidence = pd.DataFrame({"overlap": [4, 12, 12], "abs_median": [1000, 20, 1000]})
         rules = (

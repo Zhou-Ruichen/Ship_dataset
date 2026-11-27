@@ -106,7 +106,8 @@ def tidal_datum(fields) -> tuple[str | None, str]:
     return datum, status
 
 
-def apply_navigation_exclusions(cells: pd.DataFrame, units: pd.DataFrame, files: Path | None, file_cells: Path | None):
+def apply_file_exclusions(cells: pd.DataFrame, units: pd.DataFrame, files: Path | None, file_cells: Path | None,
+                          *, reason: str = "navigation_file", allow_empty: bool = False):
     keys = ["cruise", "filekey"]
     unit_lookup = units.rename(columns={"cruise_id": "cruise", "unit_id": "filekey"}).reset_index()
     file_mask = pd.Series(False, index=cells.index)
@@ -114,7 +115,7 @@ def apply_navigation_exclusions(cells: pd.DataFrame, units: pd.DataFrame, files:
     if files is not None:
         listed = pd.read_csv(files, sep="\t", usecols=keys, dtype=str)
         matched = listed.merge(unit_lookup, on=keys, how="left", validate="one_to_one")
-        if matched.unit.isna().any():
+        if not allow_empty and matched.unit.isna().any():
             raise ValueError(f"Unmatched exclusion files in {files}")
         file_mask = cells.unit.isin(matched.unit)
     if file_cells is not None:
@@ -132,8 +133,23 @@ def apply_navigation_exclusions(cells: pd.DataFrame, units: pd.DataFrame, files:
         cell_mask.loc[hits.row] = True
     removed = name_units(cells.loc[file_mask | cell_mask, ["unit", "cruise", "cell", "depth_m", "n_points"]],
                          units, cell_id=True)
-    removed["removal_reason"] = np.where(file_mask.loc[removed.index], "navigation_file", "navigation_file_cell")
+    removed["removal_reason"] = np.where(file_mask.loc[removed.index], reason, "navigation_file_cell")
     return cells.loc[~(file_mask | cell_mask)], removed
+
+
+def cruise_file_exclusion_reason(root: Path, path: Path) -> str:
+    listed = pd.read_csv(path, sep="\t", dtype=str)
+    reasons = listed.reason.dropna().unique()
+    if listed.empty or len(reasons) != 1 or listed.reason.isna().any():
+        raise ValueError("Cruise exclusion TSV must list every file, with one nonempty reason code")
+    keys = ["cruise", "filekey"]
+    manifest = pd.read_parquet(root / "files.parquet", columns=keys,
+                               filters=[("cruise", "in", listed.cruise.unique().tolist())])
+    if len(listed) != len(manifest) or not listed[keys].sort_values(keys).reset_index(drop=True).equals(
+        manifest[keys].astype(str).sort_values(keys).reset_index(drop=True)
+    ):
+        raise ValueError(f"Cruise exclusions must match the complete source file manifest for each cruise: {path}")
+    return str(reasons[0])
 
 
 def add_source_metadata(root: Path, units: pd.DataFrame, *, file_cells: bool) -> pd.DataFrame:

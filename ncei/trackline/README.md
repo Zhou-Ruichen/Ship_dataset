@@ -78,6 +78,9 @@ frozen `prospective_nested_ggm_selection.yaml` into `sb_track_bias_1min_r3`. Run
 `global-disposition --final-output-root <new-absolute-dir-ending-in-_r3>` to
 write final SB cells, `sb_track_quality_global_r3`, and the final regional
 controls. The primary checkout is the default `--data-root`.
+Tracks that exceed the crossover threshold are rejected before evaluating
+`flag_large_unapplied_bias`. The flag denotes a large unapplied bias on a
+track that did not exceed the crossover threshold.
 
 ```bash
 python -m ncei.trackline global-grid --round _r3 \
@@ -88,8 +91,9 @@ python -m ncei.trackline global-grid --round _r3 \
 The grid uses positive, finite SB depths (and valid coordinates) after
 track disposition. Accepted-track rows that fail the last cell checks are
 recorded under `_diagnostics/rejected_sb_cells.parquet`, before aggregation.
-Strict MB takes precedence, SB fills the rest, and depths ≤200 m carry
-`vertical_datum_unharmonized`. No tide or sound-speed adjustment is added.
+Strict MB takes precedence and SB fills the rest. `vertical_datum_unharmonized`
+marks depths ≤200 m and swath contributions with unknown or undocumented
+tidal datum or missing processing metadata. No tide or sound-speed adjustment is added.
 Both commands record the execution commit and SHA-256 of their inputs and
 outputs. Use product paths in the primary checkout or another durable data
 root, not paths stored only in a linked worktree.
@@ -106,9 +110,19 @@ from ncei.trackline.file_cells import aggregate_track_file
 
 `file_cells.py` supplies the same aggregator to `ncei.swath`. Selection defaults
 to `basic`; `basic_native_good` also requires a recorded native `good` state.
-Read per-track Parquet by the paths in its manifest. Read a merged grid or
-validation dataset at its directory with a Hive-aware reader, for example
-`pyarrow.dataset.dataset(path, format="parquet", partitioning="hive")`.
+Read per-track Parquet by the paths in its manifest. To read the r3 global
+grid from the repository root, select only the latitude partition files:
+
+```python
+from pathlib import Path
+import pyarrow.dataset as ds
+
+root = Path("ncei/derived/global_grid_1min_r3")
+parts = sorted(root.glob("lat_band_10deg=*/part-*.parquet"))
+grid = ds.dataset(parts, format="parquet", partitioning="hive", partition_base_dir=str(root))
+depths = grid.to_table(columns=["cell_id", "depth_m"], filter=ds.field("lat_band_10deg") == 0)
+```
+
 Join the quality sidecar to branch cells on `(branch, cell_id)`. The
 [data product guide](../../docs/数据产品规范与下游接入.md) lists schemas and
 downstream reading conventions.
