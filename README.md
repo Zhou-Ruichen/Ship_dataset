@@ -39,17 +39,17 @@ disposition and cell tiers; it is not a separate command-line package. See
 | Product | Location | Read it with / notes |
 |---|---|---|
 | JAMSTEC primary validation cells | `jamstec/multibeam/derived/validation_cells_1min/primary_ship_validation_cells_1min.parquet` | 2,394,115 one-minute cells; `ship_depth_m` is metres positive down. See the JAMSTEC guide above. |
-| Strict multibeam validation cells | `ncei/derived/validation_cells_1min/strict_primary_multibeam_cells.parquet` | 2,398,774 cells; read `representative_depth_m`. Product version `ncei_validation_cells_v0.1.0`; use its qualified manifest and SHA-256 to fix the input. |
-| Final singlebeam cells, round 2 | `ncei/derived/singlebeam/file_cells_1min_final_r2/` | Read `median_depth_m`; retain all rows in the product, then select `track_disposition != 'reject'` for use. |
+| Strict multibeam validation cells, r3 | `ncei/derived/validation_cells_1min_r3/strict_primary_multibeam_cells.parquet` | 21,635,854 cells; read `representative_depth_m` and pin the file SHA-256 from `product_manifest.json`. |
+| Final singlebeam cells, r3 | `ncei/derived/singlebeam/file_cells_1min_final_r3/*.parquet` | Read `median_depth_m`; for gridding select accepted tracks, finite positive depths and valid bins. |
 | Citable checked singlebeam points | `ncei/derived/singlebeam/points_checked/` | Read with `ncei/manifests/bathymetry_entry_manifest.parquet`; fix the directory manifest SHA-256 when citing a version. |
-| Global track disposition | `ncei/derived/sb_track_quality_global/track_quality.parquet` | One decision per singlebeam track, with evidence and threshold fields. |
+| Global track disposition, r3 | `ncei/derived/sb_track_quality_global_r3/track_quality.parquet` | One decision per singlebeam track, with evidence and threshold fields. |
 | Global crossover audit | `ncei/derived/global_sb_crossover_audit/` | Geometric crossing differences and NC time checks; do not infer regional counts by cropping the global table across tile boundaries. |
-| Merged global one-minute grid, r2 | `ncei/derived/global_grid_1min_r2/` | Hive-partitioned by `lat_band_10deg`; strict MB takes precedence and accepted final SB fills other cells. |
+| Merged global one-minute grid, r3 | `ncei/derived/global_grid_1min_r3/lat_band_10deg=*/part-*.parquet` | 30,876,431 cells. Read `depth_m` with `source_provider`; the vertical datum flag depends on the primary source. The r2 grid remains at its original path. |
 | Source-preserving static MGD77T revision | `ncei/derived/processing_revision_20261025/trackline/` | Read `points_checked/<track>__mgd77t.parquet`; primary selection is `point_selected_basic_source_quality`; depth is `depth_m_positive_down`. See that directory's README. |
 | Revised legacy FAA NetCDF | `ncei/derived/processing_revision_20261025/{legacy_faa,legacy_faa_additional}/` | FAA is mGal; missing and real zero values remain distinct. Row mapping links old/source/new indices. See each root's README. |
 | Source physical-correction states | `ncei/derived/processing_revision_20261025/source_corrections/` | Join trackline, FAA and swath state tables by their documented source keys; unknown states are not proof that a correction was absent. |
 | Historical round-2 swath products | `ncei/derived/mb_round2/` and `ncei/derived/processing_revision_20261025/swath/` | Historical three-layer sets and navigation revisions remain available at their recorded paths. |
-| Streaming swath rebuild | `ncei/derived/swath_rebuild_20261112/` | Full rebuild finished on 2026-11-18: 1,875 `completed` / 78 `failed` / 52 `format_overlap` / 254 `no_usable_files`. Selection is limited to sonar/archive flags and basic range/navigation checks; known source-version duplication and flag issues are recorded in [`spec_audit.md`](.trellis/tasks/11-12-swath-streaming-rebuild/spec_audit.md). A new standard-QC round is in progress, so downstream users should not treat this product as a delivery layer yet. See `ncei/swath/README.md` for the run root and resume contract. |
+| Streaming swath inputs to r3 | `ncei/derived/swath_rebuild_20261120/` and `ncei/derived/swath_qc_20261120_file_r3/` | File-cell rebuild and cross-cruise QC. Use the strict multibeam layer or merged global grid for downstream work. |
 
 The downstream schema, round and notification contract is
 [`docs/数据产品规范与下游接入.md`](docs/数据产品规范与下游接入.md). Registered
@@ -79,6 +79,8 @@ depth or FAA values.
 `run` reads downloaded source files sequentially, applies basic/native-quality/
 navigation selection and confirmed exact-ping exclusions, and writes the
 23-column cruise-cell L2 contract. It does not write staging or L1 by default.
+A fresh run reads `mb_round2/HNRO14RR/_staging/` to reconstruct the reviewed
+beam identities; retain that directory with its diagnosis under `mb_round2/_runs/`.
 `points` recreates checked soundings for a selected cruise, file set or bounding
 box. `census` and `coverage` produce their respective audit tables.
 
