@@ -37,6 +37,14 @@ resolved. Historical extraction manifests supply existing filekeys and
 ordinals. New keys use the SHA-256 prefix of the path relative to the platform tree.
 A file present in both roots is read once, preferring the first root.
 
+For PANGAEA pilot data, pass `--pangaea-root PATH` and a download ledger with
+the usual columns and `channel=pangaea`, `survey_id=pangaea:<DOI suffix>`.
+The root contains one directory per numeric DOI suffix. Within each directory,
+only binary files with successful ledger records and matching sizes are
+eligible. The records use direct `download.pangaea.de/dataset/<DOI suffix>/files/`
+URLs. The same ledger can contain `platforms_tree` records. PANGAEA `.sda`
+and `.s7k` appear in the manifest as unsupported; they do not contribute cells.
+
 ## Source formats and quality
 
 `.kmall`, `.gsf` and `.rec` select MB261, MB121 and MB41, respectively, with or

@@ -91,6 +91,37 @@ class SwathFormatDecodeTest(unittest.TestCase):
             self.assertFalse(row["supported"])
             self.assertEqual(row["unsupported_reason"], sources.UNSUPPORTED_REASONS[fmt])
 
+    def test_pangaea_ledger_uses_doi_namespaced_source_keys(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            directory = root / "raw/123456"
+            directory.mkdir(parents=True)
+            old_all = b"\0\0\0\0\x02I\x78\0"
+            file_contents = {"old survey.all": old_all, "modern.kmall": b"data",
+                             "legacy.sda": b"data", "polar.s7k": b"data", "unlisted.all": b"data"}
+            for filename, payload in file_contents.items():
+                (directory / filename).write_bytes(payload)
+            ledger = root / "ledger.parquet"
+            rows = [dict(survey_id="pangaea:123456", channel="pangaea", status="ok",
+                         source_url=f"https://download.pangaea.de/dataset/123456/files/{filename.replace(' ', '%20')}",
+                         bytes=len(payload)) for filename, payload in file_contents.items()
+                    if filename != "unlisted.all"]
+            pd.DataFrame(rows).to_parquet(ledger)
+            records = sources.pangaea_sources(ledger, root / "raw")["pangaea:123456"]
+            self.assertEqual({record.path.name: (record.mb_format, record.supported) for record in records},
+                             {"old survey.all": (56, True), "modern.kmall": (261, True),
+                              "legacy.sda": (181, False), "polar.s7k": (89, False)})
+            self.assertEqual(records[0].relpath.parts[0], "pangaea:123456")
+            self.assertNotEqual(records[0].filekey, sources.file_key(Path("123456") / records[0].path.name))
+            self.assertEqual(cli.main(["census", "--ledger", str(ledger), "--pangaea-root", str(root / "raw"),
+                                       "--output-root", str(root / "census")]), 0)
+            census_result = pd.read_parquet(root / "census/census.parquet")
+            self.assertEqual(census_result.cruise.unique().tolist(), ["pangaea:123456"])
+            self.assertEqual(census_result.n_files.sum(), len(records))
+            (directory / "modern.kmall").write_bytes(b"shorter ledger size")
+            with self.assertRaisesRegex(ValueError, "disagrees with its download record"):
+                sources.pangaea_sources(ledger, root / "raw")
+
     def test_mbio_null_flagged_and_unknown_do_not_depend_on_depth_nan(self):
         frame = pd.DataFrame([
             ["1", 1, i, 134., 38., np.nan if flag in (1, -127) else 2500., 0., flag]

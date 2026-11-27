@@ -30,7 +30,7 @@ from .quality import SPEED_FIELDS, QualityOptions, apply_edits, archive_esf, cle
 from .selection import BOUNDS, COUNTS, DEPTH_COUNTS, SELECTION_RULE, STAGE_COUNTS, depth_counts, depth_sign, grid_candidates
 from .source_summary import source_summary
 from .format_times import format_time_summary
-from .sources import LEDGER, ROOT, Source, discover
+from .sources import LEDGER, ROOT, Source, discover, source_family
 from .sources import OUTPUT as LEGACY_OUTPUT
 from .versions import ROLES, Scan, Version, scan_groups, scan_version, select_versions
 
@@ -48,7 +48,9 @@ def write_json(path: Path, value: dict) -> None:
 def gzip_source_integrity(source: Source, ledger: Path) -> dict:
     """Compare an invalid gzip stream with its successful download record."""
     records = pd.read_parquet(ledger, columns=["source_url", "bytes", "sha256"], filters=[
-        ("survey_id", "=", source.cruise), ("channel", "=", "platforms_tree"), ("status", "=", "ok"),
+        ("survey_id", "=", source.cruise),
+        ("channel", "=", "pangaea" if source_family(source.cruise) == "pangaea" else "platforms_tree"),
+        ("status", "=", "ok"),
     ])
     tail = "/" + source.path.relative_to(source.directory).as_posix()
     matches = records[records.source_url.map(lambda url: unquote(urlsplit(url).path).endswith(tail))]
@@ -366,7 +368,7 @@ def publish_manifests(output: Path, cruises: list[str] | None = None) -> None:
 def prepare_run(output: Path, roots: list[Path], resume: bool,
                 exclusion_path: Path | None, default_exclusions: bool, ledger: Path = LEDGER,
                 data_root: Path = ROOT, *, environment: Path | None = None,
-                options: QualityOptions = QualityOptions()) -> dict:
+                options: QualityOptions = QualityOptions(), pangaea_root: Path | None = None) -> dict:
     if output.resolve().is_relative_to(LEGACY_OUTPUT.resolve()):
         raise ValueError("the 20261112 product is read-only")
     parameters_path = output / "run_parameters.json"
@@ -393,9 +395,13 @@ def prepare_run(output: Path, roots: list[Path], resume: bool,
     }
     environment = environment or data_root / ENVIRONMENT_RELATIVE
     processing.update(mbsystem_version=environment.name, mbsystem_environment=str(environment))
+    if pangaea_root:
+        processing["pangaea_root"] = str(pangaea_root)
     if parameters_path.exists():
         saved = json.loads(parameters_path.read_text())
-        if any(saved.get(key) != value for key, value in processing.items()):
+        if saved.get("pangaea_root") != processing.get("pangaea_root") or any(
+            saved.get(key) != value for key, value in processing.items()
+        ):
             raise ValueError("resume processing parameters differ from run_parameters.json")
     else:
         sensitivity = output / exclusions.SENSITIVITY_TABLE
@@ -425,12 +431,14 @@ def record_invocation(output: Path, targets: list[str], ledger: Path, workers: i
 def run(output: Path, targets: list[str], directories: dict[str, list[tuple[Path, Path]]], invalid_pings: dict,
         workers: int, resume: bool, data_root: Path = ROOT, *, rerun: bool = False, ledger: Path = LEDGER,
         environment: Path | None = None, options: QualityOptions = QualityOptions(),
-        concurrent_cruises: int = 1, scratch_root: Path | None = None, isolate_mblist_crashes: bool = True) -> int:
+        concurrent_cruises: int = 1, scratch_root: Path | None = None, isolate_mblist_crashes: bool = True,
+        pangaea: dict[str, list[Source]] | None = None) -> int:
     """Process cruises in list order; up to `concurrent_cruises` run at once, each with its own pool."""
     failures = 0
 
     def one(cruise: str) -> dict:
-        inputs = discover(cruise, directories[cruise], data_root / "ncei/derived/mb_round2")
+        inputs = (pangaea[cruise] if pangaea and cruise in pangaea else
+                  discover(cruise, directories[cruise], data_root / "ncei/derived/mb_round2"))
         if rerun:
             (output / "_completed" / cruise).unlink(missing_ok=True)
             (output / "_checkpoints" / f"{cruise}.json").unlink(missing_ok=True)

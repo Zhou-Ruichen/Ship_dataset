@@ -22,6 +22,7 @@ def parser() -> argparse.ArgumentParser:
     for name in ("census", "run", "points"):
         command = commands.add_parser(name)
         command.add_argument("--raw-root", type=Path, action="append", help="Repeat for multiple platform trees.")
+        command.add_argument("--pangaea-root", type=Path, help="Read successful PANGAEA binary files from --ledger under this DOI-directory root.")
         command.add_argument("--output-root", type=Path)
         command.add_argument("--data-root", type=Path, default=sources.ROOT, help="Existing data checkout for MB-System and historical tables.")
         command.add_argument("--ledger", type=Path)
@@ -89,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--workers must be positive")
     if args.command == "run" and args.concurrent_cruises < 1:
         ap.error("--concurrent-cruises must be positive")
+    if args.pangaea_root and args.ledger is None:
+        ap.error("--pangaea-root requires --ledger")
     if args.command == "run":
         if not math.isfinite(args.max_navigation_speed_kmh) or args.max_navigation_speed_kmh < 0:
             ap.error("--max-navigation-speed-kmh requires a nonnegative finite value")
@@ -107,6 +110,8 @@ def main(argv: list[str] | None = None) -> int:
     roots = [root.resolve() for root in args.raw_root or [data_root / "ncei/raw_round2/platforms_tree", sources.RAW_ROOTS[1]]]
     ledger = (args.ledger or data_root / "ncei/manifests/round2_download_log.parquet").resolve()
     downloaded = sources.downloaded_cruises(ledger)
+    pangaea_root = args.pangaea_root.resolve() if args.pangaea_root else None
+    pangaea = sources.pangaea_sources(ledger, pangaea_root) if pangaea_root else {}
     requested = [args.cruise] if args.command == "points" else args.cruises
     rerun = args.command == "run" and args.rerun_cruises is not None
     if rerun:
@@ -119,9 +124,10 @@ def main(argv: list[str] | None = None) -> int:
         if not (output / "run_parameters.json").is_file():
             ap.error("--rerun-cruises requires an existing run in --output-root")
         args.resume = True
-    targets = sorted(downloaded) if not requested else list(dict.fromkeys(requested))
-    if not targets or not set(targets) <= downloaded or any(Path(c).name != c or c in {".", ".."} for c in targets):
-        ap.error("cruises must be platform-tree IDs with status=ok in the download ledger")
+    available = downloaded | pangaea.keys()
+    targets = sorted(available) if not requested else list(dict.fromkeys(requested))
+    if not targets or not set(targets) <= available or any(Path(c).name != c or c in {".", ".."} for c in targets):
+        ap.error("cruises must have status=ok in the download ledger and an input root for their source")
     if args.command == "points" and args.bbox:
         west, south, east, north = args.bbox
         if not (-180 <= west <= east <= 180 and -90 <= south <= north <= 90):
@@ -129,11 +135,13 @@ def main(argv: list[str] | None = None) -> int:
     if not requested and "RR0913" in targets:
         targets.remove("RR0913")
         targets.insert(0, "RR0913")
-    directories = sources.cruise_directories(roots, set(targets), downloaded)
+    platform_targets = set(targets) - pangaea.keys()
+    directories = sources.cruise_directories(roots, platform_targets, downloaded) if platform_targets else {}
     if args.command == "census":
         rows = []
         for cruise in targets:
-            inputs = sources.discover(cruise, directories[cruise], data_root / "ncei/derived/mb_round2")
+            inputs = (pangaea[cruise] if cruise in pangaea else
+                      sources.discover(cruise, directories[cruise], data_root / "ncei/derived/mb_round2"))
             rows.extend(census.census_rows(cruise, inputs))
         frame = pd.DataFrame(rows)
         atomic_write_parquet(frame, output / "census.parquet")
@@ -146,18 +154,19 @@ def main(argv: list[str] | None = None) -> int:
             exclusion_path = output / exclusions.EXCLUSION_TABLE
             if not exclusion_path.exists():
                 exclusions.write_default(exclusion_path, data_root / "ncei/derived/processing_revision_20261025/swath")
-        inputs = sources.discover(args.cruise, directories[args.cruise], data_root / "ncei/derived/mb_round2")
+        inputs = (pangaea[args.cruise] if args.cruise in pangaea else
+                  sources.discover(args.cruise, directories[args.cruise], data_root / "ncei/derived/mb_round2"))
         path = output / "points_checked" / f"{args.cruise}.parquet"
         points.write_points(inputs, path, set(args.files), args.bbox, exclusions.load(exclusion_path), environment)
         print(path)
         return 0
     invalid_pings = pipeline.prepare_run(output, roots, args.resume, exclusion_path,
                                          not args.no_exclusions and exclusion_path is None, ledger, data_root,
-                                         environment=environment, options=options)
+                                         environment=environment, options=options, pangaea_root=pangaea_root)
     isolate_mblist_crashes = not args.no_isolate_mblist_crashes
     pipeline.record_invocation(output, targets, ledger, args.workers, args.resume, rerun=rerun,
                                isolate_mblist_crashes=isolate_mblist_crashes)
     return pipeline.run(output, targets, directories, invalid_pings, args.workers, args.resume, data_root,
                         rerun=rerun, ledger=ledger, environment=environment, options=options,
                         concurrent_cruises=args.concurrent_cruises, scratch_root=args.scratch_root,
-                        isolate_mblist_crashes=isolate_mblist_crashes)
+                        isolate_mblist_crashes=isolate_mblist_crashes, pangaea=pangaea)

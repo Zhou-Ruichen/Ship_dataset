@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 from _common.file_io import atomic_write_parquet
 from _common.cells import compute_bins
 from ncei.trackline.file_cells import _encode_cell_key, aggregate_points, attach_constant_cols
+from .sources import source_family
 
 TARGET_PARTITION_ROWS = 40_000_000
 AGG_SCHEMA = pa.schema([
@@ -24,11 +25,11 @@ PING_TIME_COLUMNS = ["ping_time_start_us", "ping_time_end_us"]
 MBLIST_CRASH_FLAG = "has_mblist_crash"
 
 
-def source_labels(formats: list[int]) -> tuple[str, str]:
+def source_labels(formats: list[int], family: str = "ncei") -> tuple[str, str]:
     if not formats:
         return "", ""
     tag = "_".join(f"mb{fmt}" for fmt in formats)
-    return f"ncei_{tag}", f"{tag}_only" if len(formats) == 1 else tag
+    return f"{family}_{tag}", f"{tag}_only" if len(formats) == 1 else tag
 
 
 def partition_inputs(shards: list[Path], work: Path, sign: int, n_parts: int) -> list[Path]:
@@ -71,10 +72,11 @@ def partition_inputs(shards: list[Path], work: Path, sign: int, n_parts: int) ->
 
 def aggregate_cells(points: pd.DataFrame, cruise: str, formats: list[int]) -> pd.DataFrame:
     cells = aggregate_points(points)
-    source_type, completeness = source_labels(formats)
+    family = source_family(cruise)
+    source_type, completeness = source_labels(formats, family)
     result = attach_constant_cols(cells, track_id=cruise.lower(), source_type=source_type,
                                   source_completeness=completeness, instrument_class_pred="multibeam",
-                                  branch="multibeam_ncei", manual_review_flag=False)
+                                  branch=f"multibeam_{family}", manual_review_flag=False)
     if points.empty:
         return result.assign(**{name: pd.Series(dtype=float) for name in QUARTILE_COLUMNS})
     lon_bin, lat_bin = compute_bins(points.lon.to_numpy(), points.lat.to_numpy(), cells_per_degree=60.0)

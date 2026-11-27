@@ -15,7 +15,7 @@ from _common.mbsystem import PING_NAVIGATION_SCHEMA
 
 from .decode import ENVIRONMENT, MBSYSTEM_VERSION, decode
 from .selection import DEPTH_COUNTS, SELECTION_COLUMN, basic_checks, depth_counts, depth_sign, excluded_pings
-from .sources import Source
+from .sources import Source, source_family
 
 NAVIGATION_FIELDS = [
     pa.field("parser_ping_index", pa.int64()), pa.field("native_ping_counter", pa.int64()),
@@ -42,7 +42,8 @@ def checked_frame(beams: pd.DataFrame, source: Source, offset: int,
     rows = np.arange(n, dtype=np.int64)
     mb_format = source.mb_format
     return beams.assign(
-        source_type=f"ncei_mb{mb_format}", track_id=source.cruise.lower(), point_index_in_track=offset + rows,
+        source_type=f"{source_family(source.cruise)}_mb{mb_format}", track_id=source.cruise.lower(),
+        point_index_in_track=offset + rows,
         time=beams.epoch_us.to_numpy(dtype="datetime64[us]").astype("datetime64[ns]"),
         lon_raw=beams.lon, lat_raw=beams.lat, gobs=np.nan, faa=np.nan, source_completeness=f"mb{mb_format}_only",
         instrument_class_pred="multibeam", standardization_version=(

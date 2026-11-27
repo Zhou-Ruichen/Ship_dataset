@@ -7,6 +7,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pandas as pd
 import pyarrow.parquet as pq
@@ -29,6 +30,9 @@ UNSUPPORTED_REASONS = {
 MB_SUFFIX = re.compile(r"\.mb(\d+)$")
 ADDITIONAL_SUFFIXES = {".kmall": 261, ".gsf": 121, ".rec": 41}
 RAW_SUFFIXES = {".all": 58, ".rc00": 15, **ADDITIONAL_SUFFIXES}
+PANGAEA_PREFIX = "pangaea:"
+PANGAEA_FORMATS = {".sda": 181, ".s7k": 89}
+SIMRAD2_MODELS = {120, 300, 1002, 2000, 3000, 3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008}
 SB2100RW_LABELS = (b"SB2100TR", b"SB2100PR", b"SB2100DR", b"SB2100SS")
 
 
@@ -101,6 +105,59 @@ def downloaded_cruises(ledger: Path = LEDGER) -> set[str]:
         ("channel", "=", "platforms_tree"), ("status", "=", "ok"),
     ])
     return set(ledger.survey_id)
+
+
+def source_family(cruise: str) -> str:
+    return "pangaea" if cruise.startswith(PANGAEA_PREFIX) else "ncei"
+
+
+def pangaea_format(path: Path) -> tuple[int | None, str]:
+    suffix = path.suffix.lower()
+    if suffix in PANGAEA_FORMATS:
+        return PANGAEA_FORMATS[suffix], f"suffix {suffix}; not enabled for production swath"
+    if suffix == ".all":
+        with path.open("rb") as stream:
+            header = stream.read(8)
+        if len(header) == 8 and header[4] == 2 and any(
+            int.from_bytes(header[6:8], order) in SIMRAD2_MODELS for order in ("little", "big")
+        ):
+            return 56, "Simrad 2 model in .all datagram"
+    return format_of(path)
+
+
+def pangaea_sources(ledger: Path, root: Path) -> dict[str, list[Source]]:
+    """Map successful binary-file records to a flat directory per DOI."""
+    records = pd.read_parquet(ledger, columns=["survey_id", "source_url", "bytes"], filters=[
+        ("channel", "=", "pangaea"), ("status", "=", "ok"),
+    ]).sort_values(["survey_id", "source_url"]).drop_duplicates()
+    result = {}
+    for cruise, group in records.groupby("survey_id", sort=False):
+        if not re.fullmatch(r"pangaea:\d+", cruise):
+            raise ValueError(f"invalid PANGAEA cruise key: {cruise!r}")
+        doi = cruise.removeprefix(PANGAEA_PREFIX)
+        directory = root / doi
+        seen = set()
+        sources = []
+        for row in group.itertuples(index=False):
+            url = urlsplit(row.source_url)
+            parent, _, encoded_name = url.path.rpartition("/")
+            name = unquote(encoded_name)
+            if (url.scheme != "https" or url.netloc != "download.pangaea.de" or
+                    parent != f"/dataset/{doi}/files" or not name or name in {".", ".."} or
+                    any(char in name for char in ("/", "\\", "\x00")) or name in seen):
+                raise ValueError(f"invalid or duplicate PANGAEA source URL: {row.source_url!r}")
+            seen.add(name)
+            path = directory / name
+            if not is_swath_file(path) and path.suffix.lower() not in PANGAEA_FORMATS:
+                continue
+            if not path.resolve().is_relative_to(root.resolve()) or path.stat().st_size != row.bytes:
+                raise ValueError(f"PANGAEA source disagrees with its download record: {path}")
+            relpath = Path(cruise) / name
+            fmt, note = pangaea_format(path)
+            sources.append(Source(cruise, path, directory, relpath, len(sources), file_key(relpath),
+                                  fmt, note, row.bytes))
+        result[cruise] = sources
+    return result
 
 
 def cruise_directories(roots: list[Path], cruises: set[str], downloaded: set[str]) -> dict[str, list[tuple[Path, Path]]]:
