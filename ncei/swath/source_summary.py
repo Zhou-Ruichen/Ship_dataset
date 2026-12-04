@@ -10,13 +10,11 @@ import numpy as np
 from _common.r2_classifier import classify_from_arrays
 
 from .aggregation import source_labels
-from .sources import ROOT, source_family
-
-SOURCE_ARCHIVE = "ncei platforms tree direct download (raw_round2, 2026-09)"
+from .sources import ARCHIVE_NAMES, ROOT, SOURCE_CLASSIFICATION_NOTES
 
 
 def source_summary(cruise: str, formats: list[int], directories: list[Path], counts: dict,
-                   bounds: dict, sign: str, data_root: Path = ROOT) -> dict:
+                   bounds: dict, sign: str, data_root: Path = ROOT, *, archive: str = "ncei") -> dict:
     """Reduce source bounds and counts to the historical 26 source fields."""
     paths = [str(path.relative_to(data_root / "ncei") if path.is_relative_to(data_root / "ncei") else path)
              for path in directories]
@@ -30,12 +28,11 @@ def source_summary(cruise: str, formats: list[int], directories: list[Path], cou
     else:
         area = density = None
         is_mb, rule = False, ""
-    family = source_family(cruise)
-    source_type, completeness = source_labels(formats, family)
+    source_type, completeness = source_labels(formats, archive)
     return {
         "track_id": cruise.lower(), "source_type": source_type, "source_completeness": completeness,
         "source_path": ";".join(paths),
-        "source_archive": "PANGAEA DOI binary files" if family == "pangaea" else SOURCE_ARCHIVE,
+        "source_archive": ARCHIVE_NAMES[archive],
         "n_points": n, "bbox_lon_min": west, "bbox_lon_max": east,
         "bbox_lat_min": south, "bbox_lat_max": north, "bbox_area_km2": area,
         "point_density_km2": density, "has_time": counts["n_rows"] > 0,
@@ -44,7 +41,6 @@ def source_summary(cruise: str, formats: list[int], directories: list[Path], cou
         "depth_max_raw": bounds["depth_max_raw"], "instrument_class_pred": "multibeam" if is_mb else "singlebeam",
         "classification_rule": rule, "classification_review": is_mb,
         "review_reason": rule if is_mb else "r2_pred_sb_overridden_by_source",
-        "manual_override": "" if is_mb else ("multibeam; PANGAEA binary swath source" if family == "pangaea"
-                                             else "multibeam; raw .all.mb58 swath source (stage-2 provenance)"),
+        "manual_override": "" if is_mb else SOURCE_CLASSIFICATION_NOTES[archive],
         "source_author": None, "survey_id": cruise,
     }

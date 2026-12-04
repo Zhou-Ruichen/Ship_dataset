@@ -13,7 +13,6 @@ import pyarrow.parquet as pq
 from _common.file_io import atomic_write_parquet
 from _common.cells import compute_bins
 from ncei.trackline.file_cells import _encode_cell_key, aggregate_points, attach_constant_cols
-from .sources import source_family
 
 TARGET_PARTITION_ROWS = 40_000_000
 AGG_SCHEMA = pa.schema([
@@ -70,13 +69,12 @@ def partition_inputs(shards: list[Path], work: Path, sign: int, n_parts: int) ->
     return list(paths.values())
 
 
-def aggregate_cells(points: pd.DataFrame, cruise: str, formats: list[int]) -> pd.DataFrame:
+def aggregate_cells(points: pd.DataFrame, cruise: str, formats: list[int], archive: str = "ncei") -> pd.DataFrame:
     cells = aggregate_points(points)
-    family = source_family(cruise)
-    source_type, completeness = source_labels(formats, family)
+    source_type, completeness = source_labels(formats, archive)
     result = attach_constant_cols(cells, track_id=cruise.lower(), source_type=source_type,
                                   source_completeness=completeness, instrument_class_pred="multibeam",
-                                  branch=f"multibeam_{family}", manual_review_flag=False)
+                                  branch=f"multibeam_{archive}", manual_review_flag=False)
     if points.empty:
         return result.assign(**{name: pd.Series(dtype=float) for name in QUARTILE_COLUMNS})
     lon_bin, lat_bin = compute_bins(points.lon.to_numpy(), points.lat.to_numpy(), cells_per_degree=60.0)
@@ -87,12 +85,12 @@ def aggregate_cells(points: pd.DataFrame, cruise: str, formats: list[int]) -> pd
 
 
 def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_format: int, sign: int,
-                   has_mblist_crash: bool = False) -> int:
+                   has_mblist_crash: bool = False, archive: str = "ncei") -> int:
     """Write one source file's 1-arcmin cells with the cells' first and last ping times."""
     points = pd.read_parquet(shard)
     points["depth_m_positive_down"] = points.pop("depth_raw") * sign
     points = points[points.depth_m_positive_down > 0]
-    cells = aggregate_cells(points, cruise, [mb_format]).assign(filekey=filekey)
+    cells = aggregate_cells(points, cruise, [mb_format], archive).assign(filekey=filekey)
     lon_bin, lat_bin = compute_bins(points.lon.to_numpy(), points.lat.to_numpy(), cells_per_degree=60.0)
     times = points.epoch_us.groupby(_encode_cell_key(lon_bin, lat_bin), sort=False).agg(["min", "max"])
     times = times.reindex(_encode_cell_key(cells.lon_bin.to_numpy(dtype=np.int64),
@@ -105,13 +103,13 @@ def aggregate_file(shard: Path, output: Path, cruise: str, filekey: str, mb_form
 
 
 def aggregate_partition(path: Path, destination: Path, cruise: str, formats: list[int],
-                        has_mblist_crash: bool) -> tuple[int, int]:
+                        has_mblist_crash: bool, archive: str) -> tuple[int, int]:
     """Aggregate one partition of complete cells and remove its point file."""
     columns = ["lon", "lat", "depth_m_positive_down"]
     points = pd.concat([batch.to_pandas() for batch in pq.ParquetFile(path).iter_batches(
         batch_size=500_000, columns=columns)], ignore_index=True) if pq.ParquetFile(path).metadata.num_rows else (
             pd.DataFrame(columns=columns))
-    result = aggregate_cells(points, cruise, formats)
+    result = aggregate_cells(points, cruise, formats, archive)
     if has_mblist_crash:
         result[MBLIST_CRASH_FLAG] = True
     atomic_write_parquet(result, destination)
@@ -121,7 +119,7 @@ def aggregate_partition(path: Path, destination: Path, cruise: str, formats: lis
 
 def aggregate_cruise(shards: list[Path], work: Path, output: Path, cruise: str,
                      formats: list[int], sign: int, n_selected: int, *, dispatch=map,
-                     has_mblist_crash: bool = False) -> dict:
+                     has_mblist_crash: bool = False, archive: str = "ncei") -> dict:
     """Apply the canonical aggregation to disjoint groups of complete cells.
 
     Partitions hold whole cells, so `dispatch` may aggregate them in parallel.
@@ -130,7 +128,8 @@ def aggregate_cruise(shards: list[Path], work: Path, output: Path, cruise: str,
     inputs = partition_inputs(shards, work, sign, n_parts)
     cell_paths = [output if len(inputs) == 1 else work / f"cells-{i}.parquet" for i in range(len(inputs))]
     totals = list(dispatch(aggregate_partition, inputs, cell_paths,
-                           [cruise] * len(inputs), [formats] * len(inputs), [has_mblist_crash] * len(inputs)))
+                           [cruise] * len(inputs), [formats] * len(inputs), [has_mblist_crash] * len(inputs),
+                           [archive] * len(inputs)))
     n_cells = sum(cells for cells, _ in totals)
     n_points = sum(points for _, points in totals)
     if len(cell_paths) > 1:

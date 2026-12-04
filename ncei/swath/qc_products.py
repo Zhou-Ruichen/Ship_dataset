@@ -37,7 +37,8 @@ def read_jamstec(path: Path) -> pd.DataFrame:
     return pd.DataFrame({"cell": cell_keys(frame), "jamstec_reference_m": frame.ship_depth_m})
 
 
-def read_external_cruises(path: Path, cruise_names: pd.Index) -> pd.DataFrame:
+def read_external_cruises(path: Path, cruise_names: pd.Index, survey_groups: pd.DataFrame | None = None
+                          ) -> pd.DataFrame:
     frame = pd.read_parquet(path, columns=["cell", "cruise_id", "depth_m", "sigma_m"])
     lon, lat = decode_cell_key(frame.cell.to_numpy())
     if not ((lon >= 0) & (lon < 21600) & (lat >= 0) & (lat < 10800)).all():
@@ -48,11 +49,19 @@ def read_external_cruises(path: Path, cruise_names: pd.Index) -> pd.DataFrame:
     if not (np.isfinite(frame.depth_m) & frame.depth_m.gt(0)
             & np.isfinite(frame.sigma_m) & frame.sigma_m.ge(0)).all():
         raise ValueError(f"Invalid external depths or spreads in {path}")
-    codes, _ = pd.factorize(frame.pop("cruise_id"))
-    return frame.assign(cruise=codes.astype("int32") + len(cruise_names), cell=frame.cell.astype("int32"))
+    if survey_groups is not None:
+        membership = survey_groups.loc[frame.cruise_id.unique()]
+        frame = frame.loc[frame.cruise_id.isin(membership.index[membership.adopted])]
+    names = frame.pop("cruise_id")
+    codes, _ = pd.factorize(names)
+    result = frame.assign(cruise=codes.astype("int32") + len(cruise_names), cell=frame.cell.astype("int32"))
+    if survey_groups is not None:
+        result["survey_group"] = names.map(survey_groups.group_code).astype("int32")
+    return result
 
 
-def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
+def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False,
+               survey_groups: pd.DataFrame | None = None
                ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Index]:
     directory = root / ("file_cells_1min" if file_cells else "cells_1min")
     cruise_sources = sorted(directory.iterdir())
@@ -66,6 +75,9 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
         elif source.suffix == ".parquet" and source.is_file():
             paths = [source]
         else:
+            continue
+        cruise_name = source.name if file_cells else source.stem
+        if survey_groups is not None and not survey_groups.at[cruise_name, "adopted"]:
             continue
         parts = []
         cruise = len(cruise_names)
@@ -90,6 +102,8 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
                 "unit": np.int32(unit), "cruise": np.int32(cruise), "cell": keys,
                 "depth_m": frame.median_depth_m, "n_points": frame.n_points_pass.astype("int64"),
             })
+            if survey_groups is not None:
+                product["survey_group"] = np.int32(survey_groups.at[cruise_name, "group_code"])
             if time_cols:
                 product[time_cols] = frame[time_cols].astype("Int64")
                 if product[time_cols[0]].gt(product[time_cols[1]]).any():
@@ -99,12 +113,12 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
                 if spread_cols and not (iqr.isna() | (np.isfinite(iqr) & iqr.ge(0))).all():
                     raise ValueError(f"Expected finite nonnegative cell IQR in {path}")
                 product["iqr_depth_m"] = iqr
-            units.append((source.stem if not file_cells else source.name, path.stem, str(path.relative_to(root)),
+            units.append((cruise_name, path.stem, str(path.relative_to(root)),
                           bool(flags and frame[MBLIST_CRASH_FLAG].any())))
             parts.append(product)
         if parts:
             cruises.append(pd.concat(parts, ignore_index=True))
-            cruise_names.append(source.name if file_cells else source.stem)
+            cruise_names.append(cruise_name)
     if not cruises:
         raise ValueError(f"No nonempty cell products in {directory}")
     metadata = pd.DataFrame(units, columns=["cruise_id", "unit_id", "source_cell_path", MBLIST_CRASH_FLAG])

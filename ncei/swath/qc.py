@@ -29,12 +29,13 @@ def add_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     command.add_argument("--data-root", type=Path, default=ROOT,
                          help="Data checkout containing the JAMSTEC primary ship validation grid.")
-    command.add_argument("--min-other-groups", type=int, help="Number of other NCEI cruises required per cell.")
+    command.add_argument("--min-other-groups", type=int, help="Number of other survey groups required per cell.")
     command.add_argument("--max-rounds", type=int, help="Maximum decision rounds.")
     command.add_argument("--exclude-files", type=Path, help="File mode: TSV keyed by cruise and filekey.")
     command.add_argument("--exclude-file-cells", type=Path, help="File mode: Parquet keyed by cruise, filekey and cell_id.")
     command.add_argument("--exclude-cruise-files", type=Path,
                          help="File mode: TSV listing every file of each excluded cruise, with a reason code.")
+    command.add_argument("--survey-groups", type=Path, help="Use the adopted surveys and group IDs from survey-groups.")
     command.add_argument("--external-cruise-cells", type=Path,
                          help="Frozen other-cruise cells (cell, cruise_id, depth_m, sigma_m), used only as references.")
 
@@ -127,7 +128,24 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("File exclusions require --unit file")
     cruise_exclusion = args.exclude_cruise_files
     cruise_reason = qc_products.cruise_file_exclusion_reason(root, cruise_exclusion) if cruise_exclusion else None
-    cells, units, cruise_names = qc_products.read_swath(root, file_cells=file_cells, include_cell_iqr=use_cell_iqr)
+    group_path = args.survey_groups
+    survey_groups = None
+    if group_path is not None:
+        survey_groups = pd.read_parquet(group_path, columns=["cruise", "group_id", "adopted"])
+        if (survey_groups.isna().any().any() or survey_groups.adopted.dtype != bool
+                or survey_groups.loc[survey_groups.adopted, "group_id"].duplicated().any()):
+            raise ValueError(f"Expected at most one adopted cruise in each survey group: {group_path}")
+        survey_groups = survey_groups.set_index("cruise", verify_integrity=True)
+        survey_groups["group_code"] = pd.factorize(survey_groups.group_id)[0]
+    cells, units, cruise_names = qc_products.read_swath(
+        root, file_cells=file_cells, include_cell_iqr=use_cell_iqr, survey_groups=survey_groups,
+    )
+    input_cruise_names = cruise_names
+    if survey_groups is not None:
+        input_dir = root / ("file_cells_1min" if file_cells else "cells_1min")
+        input_cruise_names = pd.Index([path.name for path in input_dir.iterdir() if path.is_dir()] if file_cells else
+                                     [path.stem for path in input_dir.glob("*.parquet")])
+        units["group_id"] = units.cruise_id.map(survey_groups.group_id)
     n_input_before_navigation = len(cells)
     if exclusion_paths:
         cells, navigation = qc_products.apply_file_exclusions(
@@ -147,7 +165,7 @@ def run(args: argparse.Namespace) -> int:
     units = qc_products.add_source_metadata(root, units, file_cells=file_cells)
     jamstec = qc_products.read_jamstec(reference_path)
     external_path = args.external_cruise_cells
-    external_cruises = (qc_products.read_external_cruises(external_path, cruise_names)
+    external_cruises = (qc_products.read_external_cruises(external_path, input_cruise_names, survey_groups)
                         if external_path is not None else None)
     print(f"{args.unit}: {cells.unit.nunique():,} units; {len(cells):,} {args.unit}-cell rows", flush=True)
 
@@ -214,9 +232,12 @@ def run(args: argparse.Namespace) -> int:
         direct_inputs.append(root / "files.parquet")
     if cruise_exclusion:
         direct_inputs.append(cruise_exclusion)
+    if group_path is not None:
+        direct_inputs.append(group_path)
     write_product_manifest(output / "run_parameters.json", {
         "input_root": str(root), "jamstec_reference": str(reference_path), "unit": args.unit,
         **({"external_cruise_cells": str(external_path.resolve())} if external_path is not None else {}),
+        **({"survey_groups": str(group_path.resolve())} if group_path is not None else {}),
         "policy": args.rule, "config_path": str(config_path),
         "config_sha256": hashlib.sha256(config_bytes).hexdigest(), "config": source_config,
         "effective_config": config,

@@ -37,13 +37,29 @@ resolved. Historical extraction manifests supply existing filekeys and
 ordinals. New keys use the SHA-256 prefix of the path relative to the platform tree.
 A file present in both roots is read once, preferring the first root.
 
-For PANGAEA pilot data, pass `--pangaea-root PATH` and a download ledger with
-the usual columns and `channel=pangaea`, `survey_id=pangaea:<DOI suffix>`.
-The root contains one directory per numeric DOI suffix. Within each directory,
-only binary files with successful ledger records and matching sizes are
-eligible. The records use direct `download.pangaea.de/dataset/<DOI suffix>/files/`
-URLs. The same ledger can contain `platforms_tree` records. PANGAEA `.sda`
-and `.s7k` appear in the manifest as unsupported; they do not contribute cells.
+To combine archives, repeat `--archive NAME LEDGER ROOT`. When supplied, the
+listed archives define the inputs. NCEI can use multiple roots with one
+ledger. Explicit NCEI IDs stay unchanged. MGDS uses `mgds:<survey>` and
+PANGAEA uses `pangaea:<DOI suffix>`.
+
+```bash
+python -m ncei.swath run \
+  --archive ncei ncei/manifests/round2_download_log.parquet ncei/raw_round2/platforms_tree \
+  --archive mgds /mnt/data3/ship_raw/mgds_20261205/mgds_download_log.jsonl /mnt/data3/ship_raw/mgds \
+  --archive pangaea /mnt/data3/ship_raw/pangaea_slow_20261204/pangaea_download_log.jsonl /mnt/data3/ship_raw/pangaea \
+  --cruises RR0913 mgds:VANC07MV pangaea:939822 --workers 8 \
+  --output-root /mnt/data3/ship_work/swath_multi_archive/example
+```
+
+MGDS reads the latest record per `data_uid` from its JSONL log. PANGAEA reads
+the latest record per DOI and binary download URL, including logs from the
+pilot. Both readers require `status=ok`, a completed file under the archive
+root, and matching byte size and SHA-256. A running download can contribute
+its completed files. Keep a log snapshot when comparing repeat runs, and use
+`--rerun-cruises` to rebuild a completed cruise after more files arrive.
+MGDS `.mbNN.gz` uses its suffix's format number. PANGAEA `.sda` and `.s7k`
+appear in `census` as unsupported. `files.parquet` retains the archive label,
+SHA-256, source URL, ship and sonar where known, and the MGDS file licence.
 
 ## Source formats and quality
 
@@ -174,7 +190,8 @@ navigation keys are discarded only when the two beam listings and navigation
 are identical. Signed `nan` values are read; a nonfinite depth in U0 rejects
 that sounding rather than the file. MB84 reads `NavUnits` from the XTF header:
 longitude and latitude in degrees need no `.prj`; projected coordinates in
-metres require the original uncompressed filename's `.prj`.
+metres require the original uncompressed filename's `.prj`. A missing
+projection leaves the file `failed` with zero cells.
 For degree-coordinate XTF, the file manifest compares the number of complete
 type-2 bathymetry packets with the number of listed pings. A short listing
 is `decoded_partial`; its diagnostics appear in `files.parquet`. Its soundings
@@ -235,13 +252,35 @@ Other supported-file decoding failures still block L2. Use
 invocation records which policy was used. A cruise with no sources or
 only unsupported sources has status `no_usable_files`.
 
-When gzip reports corrupt compressed data, the file's SHA-256 and byte size
-are compared with its successful platform-tree download record. If both
-match, the file has status `source_gzip_corrupt` and the other files can
-produce L2. A mismatch or missing download record sets `download_mismatch`,
-blocks the cruise L2, and enters `download_mismatches.parquet` for redownload.
-The original gzip error remains in `error_detail`. Cruise summaries record
-`n_source_gzip_corrupt` and `n_download_mismatch`.
+NCEI checks successful file download records against both byte size and
+SHA-256 before decoding. The archive retains historical filekeys for matched
+files. A corrupt gzip stream with a matching successful record has
+status `source_gzip_corrupt`; the other files can produce L2. A failed
+integrity check sets `download_mismatch`, blocks the cruise and enters
+`download_mismatches.parquet` for redownload.
+
+## Reviewed file rules
+
+Supply `--file-dispositions TABLE.tsv` with `cruise`, `filekey`, `disposition`
+and `reason`, or `--format-overrides TABLE.tsv` with `cruise`, `filekey`,
+`mb_format` and `reason`. Both tables use the identity in `files.parquet`.
+A disposition beginning with `excluded` keeps the file's status and reason
+in the manifest and leaves it out of decoding and version selection. A
+format override sets the MB-System format before any version scans and is
+recorded in `format_override_reason`. The same tables apply to `census` and
+`points` when supplied.
+
+```bash
+python -m ncei.swath run --cruises RC04 NBP1208 --workers 8 \
+  --file-dispositions ncei/swath/config/r4_file_dispositions.tsv \
+  --format-overrides ncei/swath/config/r4_format_overrides.tsv \
+  --output-root /mnt/data3/ship_work/swath_multi_archive/r4_rules
+```
+
+The initial r4 tables record the RC04 decode-consistency exclusions, the
+REM-02MV `swath_boxavg` exclusion, and the NBP1208 MB56 overrides. Each run
+records the rule paths and SHA-256 in `run_parameters.json`. Resume requires
+the original rule inputs. Start a new output root when changing a table.
 
 ## Products
 
@@ -252,7 +291,7 @@ The original gzip error remains in `error_detail`. Cruise summaries record
 | `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, version and speed diagnostics, ping-time bounds in UTC integer microseconds |
 | `cruises.parquet` | Cruise status, counts, format intervals and overlaps, MB-System version and environment path, elapsed seconds, the former stage-36 source fields |
 | `download_mismatches.parquet` | Files needing redownload, with source URLs, expected and observed sizes and SHA-256 |
-| `run_parameters.json` | Raw roots, selection rule, exclusion-table path and SHA-256, quality parameters, MB-System environment, code commit |
+| `run_parameters.json` | Archive inputs, selection rule, rule-table paths and SHA-256, quality parameters, MB-System environment, code commit |
 | `run_invocations.jsonl` | Append-only invocation times, cruise and forced-rerun lists, ledger paths, workers, resume settings and code commit |
 | `excluded_pings.parquet` | The default 19 confirmed-invalid source ping identities |
 | `hnro14rr_sensitivity_beams.parquet` | 11,816 diagnosed beam identities, excluded from the default selection rules |
@@ -276,7 +315,7 @@ record version replacement, removal/restoration by archived ESF and mbclean,
 and speed rejection, in that order. `n_selected` is the final count.
 `n_excluded_beams` includes all soundings on the reviewed invalid pings.
 
-`--resume` requires matching input roots, selection, exclusion-table contents,
+`--resume` requires matching input roots, selection, rule and exclusion tables,
 quality settings, aggregation parameters and MB-System environment.
 Each invocation can extend the cruise list;
 completed cruises are skipped and an incomplete cruise is rebuilt from its raw files. Interrupted
@@ -298,6 +337,31 @@ removes that cruise's completion marker, old checkpoint and L2; other cruise
 products and checkpoints are retained. Use the same input roots, exclusions,
 and aggregation parameters as the original run.
 
+## Cross-archive survey groups
+
+```bash
+python -m ncei.swath survey-groups \
+  --input-root ncei/derived/swath_rebuild_20261120 --input-root path/to/increment \
+  --ncei-ledger ncei/manifests/round2_download_log.parquet \
+  --survey-metadata path/to/survey_metadata.tsv --output path/to/survey_groups.parquet
+```
+
+`survey-groups` joins files and cruise manifests. Matching SHA-256 and size,
+or the same ship and sonar with overlapping UTC ping intervals, connect
+cruises from different archives. The table records the archive, cruise,
+group ID, evidence, linked cruises, and adoption decision. It adopts one
+version with usable cells per group using the swath file version priorities.
+For equal priority, it keeps the cruise with more cells, then the first
+cruise ID in lexical order. The group table selects whole cruise versions
+for joint coverage and QC. Earlier archive products remain available by
+cruise ID. A later input root supplies the inventory when a cruise ID appears
+in several roots. NCEI surveys in a single-archive run each keep their own group.
+
+`--ncei-ledger` recovers the ship and recorded digest for old NCEI manifests
+when the file path and byte size match. `--survey-metadata` supplies `cruise`,
+`ship`, and optional `sonar` or documented `version_role` for source metadata
+missing from the manifests. Matching by time requires a known ship and sonar.
+
 ## Cross-cruise quality control
 
 For an incremental run, `--external-cruise-cells` adds frozen reference rows
@@ -305,14 +369,18 @@ without changing their actions or including them in the output grids. Supply
 one row per outside cruise and cell, with columns `cruise_id`, `cell` (the
 internal encoded cell key), `depth_m` (median file-cell depth), and `sigma_m`
 (median file-cell IQR divided by 1.349). These rows and the other active target
-cruises each receive one vote per cell; the target cruise is left out.
+cruises each receive one vote per cell. With `--survey-groups`, active and
+external cells use the adopted cruise for each group, and the whole target
+group is left out. Include the active and external cruise IDs in the group
+table.
 
 Run on a completed swath rebuild with file cells. Select the rule to apply;
 each run evaluates both rules on the same evidence at each round.
 
 ```bash
 python -m ncei.swath qc --input-root path/to/swath_run \
-  --qc-output-root path/to/swath_qc --unit file --rule tvu
+  --qc-output-root path/to/swath_qc --unit file --rule tvu \
+  --survey-groups path/to/survey_groups.parquet
 ```
 
 File mode can apply `--exclude-files` (TSV: `cruise`, `filekey`) and
@@ -327,9 +395,9 @@ cells, which never contribute to the leave-one-cruise-out reference.
 
 The residual is the unit's positive-down median depth minus the reference
 depth in the same 1′ cell. For each other NCEI cruise, take the equally
-weighted median of its contributing file cells. The leave-one-cruise-out
-reference is the median of those cruise values, requiring two other cruises
-by default. No files from the target cruise contribute to its reference.
+weighted median of its contributing file cells. The leave-one-survey-out
+reference is the median of those survey values, requiring two other survey
+groups by default. Without a survey group table, each cruise is one survey.
 The JAMSTEC primary ship validation grid (`ship_depth_m`) is evaluated
 separately. No global bathymetry model is read.
 

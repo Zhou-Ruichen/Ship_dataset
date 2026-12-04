@@ -21,7 +21,9 @@ SONAR_MODEL_DIRECTORY = re.compile(r"(?:em|reson|seabat|seabeam)[-_]?\d+[a-z0-9]
 EX_EM304_LINE = re.compile(r"(\d{4}_\d{8}_\d{6})(?:_ex\d{4}_mb)?(?:_em304)?")
 PROCESSED = re.compile(r"(?:^|[_.-])processed(?:$|[_.-])")
 PROCESSED_SUFFIX = re.compile(r"(?<=\d)p+$|(?<=shipname)p+$|(?<=\.all)p+$|(?<=\.rec)p+$")
-ROLES = ("raw", "processing_format", "processed_gsf", "edited", "conversion", "processed_evidence")
+ROLE_PRIORITY = {"raw": 0, "processing_format": 1, "processed_gsf": 2, "edited": 3,
+                 "conversion": -1, "processed_evidence": 2}
+ROLES = tuple(ROLE_PRIORITY)
 
 
 @dataclass(frozen=True)
@@ -72,12 +74,12 @@ def describe(source: Source, *, sibling_names: set[str] = frozenset()) -> Versio
             and (match := EX_EM304_LINE.fullmatch(stem))):
         line = (*group, match[1])
     if edit_count:
-        return Version(group, "edited", (3, edit_count, int(source.mb_format == 43)), line)
+        return Version(group, "edited", (ROLE_PRIORITY["edited"], edit_count, int(source.mb_format == 43)), line)
     if source.mb_format == 121 and ("level_01" in parents or any(PROCESSED.search(part) for part in (*parents, name))):
-        return Version(group, "processed_gsf", (2, 0, 0), line)
+        return Version(group, "processed_gsf", (ROLE_PRIORITY["processed_gsf"], 0, 0), line)
     if source.mb_format in {57, 59}:
-        return Version(group, "processing_format", (1, 0, 0), line)
-    return Version(group, "raw", (0, 0, 0), line)
+        return Version(group, "processing_format", (ROLE_PRIORITY["processing_format"], 0, 0), line)
+    return Version(group, "raw", (ROLE_PRIORITY["raw"], 0, 0), line)
 
 
 @dataclass
@@ -228,8 +230,8 @@ def select_versions(groups: list[tuple[list[Source], set[str]]], versions: dict[
                 if scans[key].flags - raw_flags[versions[key].line]:
                     evidence.add("manual_or_filter_beam_flags")
                 info["version_evidence"] = sorted(evidence)
-                versions[key] = Version(versions[key].group, "processed_evidence" if evidence else "conversion",
-                                        (2 if evidence else -1, 0, 0), versions[key].line)
+                role = "processed_evidence" if evidence else "conversion"
+                versions[key] = Version(versions[key].group, role, (ROLE_PRIORITY[role], 0, 0), versions[key].line)
         ordered = sorted((source for source in members if source.filekey in scans),
                          key=lambda source: versions[source.filekey].priority, reverse=True)
         retained = []

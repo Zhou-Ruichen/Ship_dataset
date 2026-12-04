@@ -132,18 +132,16 @@ class StreamingSwathTest(unittest.TestCase):
                 decoded.attrs["navigation"] = frame[["ping_navigation_record_index", "epoch_us", "ping_lon",
                                                     "ping_lat", "valid_ping_navigation"]]
                 return decoded
-            directories = {'TEST': [root], 'NEXT': [root]}
-            with patch.object(pipeline, 'discover', side_effect=[[bad], [next_source]]), \
-                    patch.object(pipeline, 'decode', side_effect=mock_decode):
-                self.assertEqual(pipeline.run(root, ['TEST', 'NEXT'], directories, {}, 1, False), 1)
+            sources_by_cruise = {'TEST': [bad], 'NEXT': [next_source]}
+            with patch.object(pipeline, 'decode', side_effect=mock_decode):
+                self.assertEqual(pipeline.run(root, ['TEST', 'NEXT'], sources_by_cruise, {}, 1, False), 1)
             summary = pd.read_parquet(root / 'cruises.parquet').set_index('cruise')
             self.assertEqual(summary.loc['TEST', 'status'], 'failed')
             self.assertEqual(summary.loc['NEXT', 'status'], 'completed')
             self.assertFalse((root / 'cells_1min/TEST.parquet').exists())
             self.assertTrue((root / '_completed/NEXT').exists())
             self.assertFalse((root / '_tmp/NEXT').exists())
-            with patch.object(pipeline, 'discover', side_effect=AssertionError('must skip')):
-                self.assertEqual(pipeline.run(root, ['NEXT'], directories, {}, 1, True), 0)
+            self.assertEqual(pipeline.run(root, ['NEXT'], {}, {}, 1, True), 0)
 
     def test_empty_historical_manifest_uses_raw_sources(self):
         with tempfile.TemporaryDirectory() as name:
@@ -176,8 +174,7 @@ class StreamingSwathTest(unittest.TestCase):
             common = ['run', '--data-root', str(root), '--raw-root', str(root / 'raw'),
                       '--ledger', str(root / 'ledger.parquet'), '--output-root', str(output),
                       '--no-exclusions']
-            with patch.object(sources, 'downloaded_cruises', return_value={'RR0913', 'SECOND'}), \
-                    patch.object(sources, 'cruise_directories', return_value={}), \
+            with patch.dict(sources.READERS, ncei=lambda *_: {'RR0913': [], 'SECOND': []}), \
                     patch.object(exclusions, 'write_sensitivity', side_effect=write_sensitivity), \
                     patch.object(pipeline, 'run', return_value=0) as run:
                 self.assertEqual(cli.main([*common, '--cruises', 'RR0913']), 0)

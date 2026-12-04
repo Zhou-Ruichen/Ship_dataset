@@ -22,22 +22,25 @@ STAT_COLUMNS = (
 
 def cross_cruise_residuals(cells: pd.DataFrame, min_other_groups: int, *, file_cells: bool,
                           include_cell_iqr: bool = False, external_cruises: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Give each other cruise one cell value, even when it supplies several files."""
-    depths = cells[["cell", "cruise", "depth_m"]]
+    """Give each other survey one cell value and omit the entire target survey."""
+    group = "survey_group" if "survey_group" in cells else "cruise"
+    depths = cells[["cell", group, "depth_m"]]
     if include_cell_iqr:
         depths = depths.assign(sigma_m=cells["iqr_depth_m"].fillna(0) / NORMAL_IQR if "iqr_depth_m" in cells else 0.0)
-    reference = depths.groupby(["cell", "cruise"], sort=False, as_index=False).median() if file_cells else depths
+    reference = depths.groupby(["cell", group], sort=False, as_index=False).median() if file_cells else depths
     if external_cruises is not None:
         reference = pd.concat([reference, external_cruises[reference.columns]], ignore_index=True)
+    if group == "survey_group" and reference.duplicated(["cell", group]).any():
+        reference = reference.groupby(["cell", group], sort=False, as_index=False).median()
     reference = reference.loc[reference.cell.duplicated(keep=False)]
     overlap = depths.loc[depths.cell.isin(reference.cell)]
     residuals = leave_one_group_out_residuals(
-        overlap, "depth_m", "cruise", reference=reference, cell_col="cell",
+        overlap, "depth_m", group, reference=reference, cell_col="cell",
         min_other_groups=min_other_groups,
     ).rename(columns={"reference_median": "loo_reference_m", "residual": "loo_residual_m"})
     if include_cell_iqr:
         spreads = leave_one_group_out_residuals(
-            overlap, "sigma_m", "cruise", reference=reference, cell_col="cell",
+            overlap, "sigma_m", group, reference=reference, cell_col="cell",
             min_other_groups=min_other_groups,
         )
         residuals["loo_reference_sigma_m"] = spreads.reference_median

@@ -101,26 +101,29 @@ class SwathFormatDecodeTest(unittest.TestCase):
                              "legacy.sda": b"data", "polar.s7k": b"data", "unlisted.all": b"data"}
             for filename, payload in file_contents.items():
                 (directory / filename).write_bytes(payload)
-            ledger = root / "ledger.parquet"
+            ledger = root / "ledger.jsonl"
             rows = [dict(survey_id="pangaea:123456", channel="pangaea", status="ok",
                          source_url=f"https://download.pangaea.de/dataset/123456/files/{filename.replace(' ', '%20')}",
-                         bytes=len(payload)) for filename, payload in file_contents.items()
+                         bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+                    for filename, payload in file_contents.items()
                     if filename != "unlisted.all"]
-            pd.DataFrame(rows).to_parquet(ledger)
-            records = sources.pangaea_sources(ledger, root / "raw")["pangaea:123456"]
+            rows.append(dict(survey_id="pangaea:123456", status="ok",
+                             source_url="https://doi.pangaea.de/10.1594/PANGAEA.123456?format=textfile"))
+            ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            records = sources.pangaea_sources(ledger, [root / "raw"], set(), root)["pangaea:123456"]
             self.assertEqual({record.path.name: (record.mb_format, record.supported) for record in records},
                              {"old survey.all": (56, True), "modern.kmall": (261, True),
                               "legacy.sda": (181, False), "polar.s7k": (89, False)})
             self.assertEqual(records[0].relpath.parts[0], "pangaea:123456")
             self.assertNotEqual(records[0].filekey, sources.file_key(Path("123456") / records[0].path.name))
-            self.assertEqual(cli.main(["census", "--ledger", str(ledger), "--pangaea-root", str(root / "raw"),
+            self.assertEqual(cli.main(["census", "--archive", "pangaea", str(ledger), str(root / "raw"),
                                        "--output-root", str(root / "census")]), 0)
             census_result = pd.read_parquet(root / "census/census.parquet")
             self.assertEqual(census_result.cruise.unique().tolist(), ["pangaea:123456"])
             self.assertEqual(census_result.n_files.sum(), len(records))
-            (directory / "modern.kmall").write_bytes(b"shorter ledger size")
-            with self.assertRaisesRegex(ValueError, "disagrees with its download record"):
-                sources.pangaea_sources(ledger, root / "raw")
+            (directory / "modern.kmall").write_bytes(b"DATA")
+            records = sources.pangaea_sources(ledger, [root / "raw"], set(), root)["pangaea:123456"]
+            self.assertNotIn("modern.kmall", {record.path.name for record in records})
 
     def test_mbio_null_flagged_and_unknown_do_not_depend_on_depth_nan(self):
         frame = pd.DataFrame([
@@ -146,14 +149,19 @@ class SwathFormatDecodeTest(unittest.TestCase):
                 path.write_bytes(b"invalid gzip fixture")
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
                 ledger = root / "ledger.parquet"
-                pd.DataFrame([dict(survey_id="TEST", channel="platforms_tree", status="ok",
-                                   source_url="https://example.org/TEST/bad.mb43.gz",
-                                   bytes=path.stat().st_size, sha256=digest if matches else "0" * 64)]).to_parquet(
-                    ledger, index=False)
-                bad = sources.Source("TEST", path, directory, Path("TEST/bad.mb43.gz"),
-                                     0, "bad", 43, "", path.stat().st_size)
-                good = sources.Source("TEST", directory / "good.mb43.gz", directory, Path("TEST/good.mb43.gz"),
-                                      1, "good", 43, "", 1)
+                good_path = directory / "good.mb43.gz"
+                good_payload = gzip.compress(b"sample")
+                good_path.write_bytes(good_payload)
+                pd.DataFrame([
+                    dict(survey_id="TEST", channel="platforms_tree", status="ok",
+                         source_url=f"https://example.org/TEST/{name}", bytes=size, sha256=expected)
+                    for name, size, expected in (
+                        (path.name, path.stat().st_size, digest if matches else "0" * 64),
+                        (good_path.name, len(good_payload), hashlib.sha256(good_payload).hexdigest()),
+                    )
+                ]).to_parquet(ledger, index=False)
+                inputs = sources.ncei_sources(ledger, [root / "raw"], {"TEST"}, root / "history")
+                bad = next(source for source in inputs["TEST"] if source.path == path)
                 frame = pd.DataFrame(dict(
                     lon=[134.], lat=[38.], depth_raw=[2500.], native_quality_state=["good"],
                     epoch_us=[1_000_000], native_ping_counter=[1], parser_ping_index=[0], beam_index=[0],
@@ -164,7 +172,7 @@ class SwathFormatDecodeTest(unittest.TestCase):
                                    n_source_pings=1, n_invalid_navigation_pings=0)
 
                 def mock_decode(record, _temp, _environment, *, retain_navigation):
-                    if record.filekey == "bad":
+                    if record.filekey == bad.filekey:
                         raise decode.GzipCorruptionError("invalid compressed data")
                     decoded = frame.copy()
                     decoded.attrs["navigation"] = frame[["ping_navigation_record_index", "epoch_us", "ping_lon",
@@ -172,9 +180,8 @@ class SwathFormatDecodeTest(unittest.TestCase):
                     return decoded
 
                 output = root / "output"
-                with patch.object(pipeline, "discover", return_value=[bad, good]), \
-                        patch.object(pipeline, "decode", side_effect=mock_decode):
-                    status = pipeline.run(output, ["TEST"], {"TEST": []}, {}, 1, False, ledger=ledger)
+                with patch.object(pipeline, "decode", side_effect=mock_decode):
+                    status = pipeline.run(output, ["TEST"], inputs, {}, 1, False)
                 self.assertEqual(status, int(not matches))
                 summary, = pd.read_parquet(output / "cruises.parquet").to_dict("records")
                 self.assertEqual(summary["n_source_gzip_corrupt"], int(matches))
@@ -184,9 +191,10 @@ class SwathFormatDecodeTest(unittest.TestCase):
                 pending = pd.read_parquet(output / "download_mismatches.parquet")
                 self.assertEqual(len(pending), int(not matches))
                 files = pd.read_parquet(output / "files.parquet").set_index("filekey")
-                self.assertEqual(files.loc["bad", "observed_sha256"], digest)
-                self.assertIn("invalid compressed data", files.loc["bad", "error_detail"])
-                self.assertEqual(files.loc["bad", "status"], "source_gzip_corrupt" if matches else "download_mismatch")
+                self.assertEqual(files.loc[bad.filekey, "observed_sha256"], digest)
+                self.assertIn("invalid compressed data" if matches else "differs from download record",
+                              files.loc[bad.filekey, "error_detail"])
+                self.assertEqual(files.loc[bad.filekey, "status"], "source_gzip_corrupt" if matches else "download_mismatch")
 
     def test_no_source_files_are_no_usable_files(self):
         with tempfile.TemporaryDirectory() as name:
@@ -209,8 +217,7 @@ class SwathFormatDecodeTest(unittest.TestCase):
                 root / "cruises.parquet", index=False)
             (root / "_checkpoints").mkdir()
             (root / "_checkpoints/KEEP.json").write_text("unrelated pending checkpoint")
-            with patch.object(pipeline, "discover", return_value=[]):
-                self.assertEqual(pipeline.run(root, ["TARGET"], {"TARGET": []}, {}, 1, True, rerun=True), 0)
+            self.assertEqual(pipeline.run(root, ["TARGET"], {"TARGET": []}, {}, 1, True, rerun=True), 0)
             self.assertFalse((root / "_completed/TARGET").exists())
             self.assertFalse((root / "cells_1min/TARGET.parquet").exists())
             self.assertEqual((root / "cells_1min/KEEP.parquet").read_bytes(), b"original product")
@@ -232,8 +239,7 @@ class SwathFormatDecodeTest(unittest.TestCase):
             listing.write_text("TARGET\nSECOND\n")
             common = ["run", "--data-root", str(root), "--raw-root", str(root / "raw"),
                       "--ledger", str(root / "ledger"), "--output-root", str(output), "--no-exclusions"]
-            with patch.object(sources, "downloaded_cruises", return_value={"TARGET", "SECOND"}), \
-                    patch.object(sources, "cruise_directories", return_value={}), \
+            with patch.dict(sources.READERS, ncei=lambda *_: {"TARGET": [], "SECOND": []}), \
                     patch.object(exclusions, "write_sensitivity", side_effect=write_sensitivity), \
                     patch.object(pipeline, "run", return_value=0) as run:
                 self.assertEqual(cli.main([*common, "--cruises", "TARGET"]), 0)

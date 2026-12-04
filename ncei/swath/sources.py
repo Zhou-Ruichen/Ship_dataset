@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import json
 import re
-from dataclasses import dataclass
+from collections import defaultdict
+from collections.abc import Set
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import pandas as pd
 import pyarrow.parquet as pq
+
+from _common.io_manifest import sha256_file
+
+from .sonars import SIMRAD2_MODELS, identify_sonar
 
 ROOT = Path(__file__).resolve().parents[2]
 RAW_ROOTS = (
@@ -30,9 +37,7 @@ UNSUPPORTED_REASONS = {
 MB_SUFFIX = re.compile(r"\.mb(\d+)$")
 ADDITIONAL_SUFFIXES = {".kmall": 261, ".gsf": 121, ".rec": 41}
 RAW_SUFFIXES = {".all": 58, ".rc00": 15, **ADDITIONAL_SUFFIXES}
-PANGAEA_PREFIX = "pangaea:"
 PANGAEA_FORMATS = {".sda": 181, ".s7k": 89}
-SIMRAD2_MODELS = {120, 300, 1002, 2000, 3000, 3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008}
 SB2100RW_LABELS = (b"SB2100TR", b"SB2100PR", b"SB2100DR", b"SB2100SS")
 
 
@@ -94,21 +99,21 @@ class Source:
     mb_format: int | None
     format_note: str
     bytes: int
+    archive: str = "ncei"
+    ship: str | None = None
+    sonar: str | None = None
+    sha256: str | None = None
+    license: str | None = None
+    source_url: str | None = None
+    expected_bytes: int | None = None
+    expected_sha256: str | None = None
+    disposition: str | None = None
+    disposition_reason: str | None = None
+    format_override_reason: str | None = None
 
     @property
     def supported(self) -> bool:
-        return self.mb_format in SUPPORTED_FORMATS
-
-
-def downloaded_cruises(ledger: Path = LEDGER) -> set[str]:
-    ledger = pd.read_parquet(ledger, columns=["survey_id"], filters=[
-        ("channel", "=", "platforms_tree"), ("status", "=", "ok"),
-    ])
-    return set(ledger.survey_id)
-
-
-def source_family(cruise: str) -> str:
-    return "pangaea" if cruise.startswith(PANGAEA_PREFIX) else "ncei"
+        return self.disposition is None and self.mb_format in SUPPORTED_FORMATS
 
 
 def pangaea_format(path: Path) -> tuple[int | None, str]:
@@ -125,45 +130,12 @@ def pangaea_format(path: Path) -> tuple[int | None, str]:
     return format_of(path)
 
 
-def pangaea_sources(ledger: Path, root: Path) -> dict[str, list[Source]]:
-    """Map successful binary-file records to a flat directory per DOI."""
-    records = pd.read_parquet(ledger, columns=["survey_id", "source_url", "bytes"], filters=[
-        ("channel", "=", "pangaea"), ("status", "=", "ok"),
-    ]).sort_values(["survey_id", "source_url"]).drop_duplicates()
-    result = {}
-    for cruise, group in records.groupby("survey_id", sort=False):
-        if not re.fullmatch(r"pangaea:\d+", cruise):
-            raise ValueError(f"invalid PANGAEA cruise key: {cruise!r}")
-        doi = cruise.removeprefix(PANGAEA_PREFIX)
-        directory = root / doi
-        seen = set()
-        sources = []
-        for row in group.itertuples(index=False):
-            url = urlsplit(row.source_url)
-            parent, _, encoded_name = url.path.rpartition("/")
-            name = unquote(encoded_name)
-            if (url.scheme != "https" or url.netloc != "download.pangaea.de" or
-                    parent != f"/dataset/{doi}/files" or not name or name in {".", ".."} or
-                    any(char in name for char in ("/", "\\", "\x00")) or name in seen):
-                raise ValueError(f"invalid or duplicate PANGAEA source URL: {row.source_url!r}")
-            seen.add(name)
-            path = directory / name
-            if not is_swath_file(path) and path.suffix.lower() not in PANGAEA_FORMATS:
-                continue
-            if not path.resolve().is_relative_to(root.resolve()) or path.stat().st_size != row.bytes:
-                raise ValueError(f"PANGAEA source disagrees with its download record: {path}")
-            relpath = Path(cruise) / name
-            fmt, note = pangaea_format(path)
-            sources.append(Source(cruise, path, directory, relpath, len(sources), file_key(relpath),
-                                  fmt, note, row.bytes))
-        result[cruise] = sources
-    return result
-
-
 def cruise_directories(roots: list[Path], cruises: set[str], downloaded: set[str]) -> dict[str, list[tuple[Path, Path]]]:
     """Index the flat and ship-prefixed platform trees in root priority order."""
     result = {cruise: [] for cruise in cruises}
     for root in roots:
+        if not root.is_dir():
+            continue
         for directory in sorted(root.iterdir()):
             if not directory.is_dir():
                 continue
@@ -229,3 +201,156 @@ def discover(cruise: str, directories: list[tuple[Path, Path]],
         sources.append(Source(cruise, path, directory, rel, ordinal, file_key(rel),
                               fmt, note, path.stat().st_size))
     return sources
+
+
+SOURCE_CLASSIFICATION_NOTES = {
+    "ncei": "multibeam; raw .all.mb58 swath source (stage-2 provenance)",
+    "pangaea": "multibeam; PANGAEA binary swath source",
+    "mgds": "multibeam; MGDS multibeam files",
+}
+ARCHIVE_NAMES = {
+    "ncei": "ncei platforms tree direct download (raw_round2, 2026-09)",
+    "pangaea": "PANGAEA DOI binary files",
+    "mgds": "MGDS multibeam files",
+}
+
+
+def ncei_url_parts(url: str, cruise: str) -> tuple[str | None, tuple[str, ...]]:
+    parts = Path(unquote(urlsplit(url).path)).parts
+    if cruise not in parts:
+        return None, ()
+    index = parts.index(cruise)
+    ship = parts[index - 1] if index > 1 and "ships" in parts[:index] else None
+    return ship, parts[index + 1:]
+
+
+def ncei_records(ledger: Path, requested: set[str]) -> pd.DataFrame:
+    filters = [("channel", "=", "platforms_tree"), ("status", "=", "ok")]
+    if requested:
+        filters.append(("survey_id", "in", sorted(requested)))
+    return pd.read_parquet(ledger, columns=["survey_id", "source_url", "bytes", "sha256"], filters=filters)
+
+
+def platform_index(records, cruise: str) -> tuple[str | None, dict]:
+    by_name = defaultdict(list)
+    ships = set()
+    for row in records.itertuples(index=False):
+        ship, parts = ncei_url_parts(row.source_url, cruise)
+        if ship:
+            ships.add(ship)
+        if parts:
+            by_name[parts[-1]].append((parts, row))
+    return next(iter(ships)) if len(ships) == 1 else None, by_name
+
+
+def platform_record(index: dict, tail: tuple[str, ...]):
+    return next((row for parts, row in reversed(index.get(tail[-1], ())) if parts[-len(tail):] == tail), None)
+
+
+def ncei_sources(ledger: Path, roots: list[Path], requested: set[str], historical: Path,
+                 completed: Set[str] = frozenset()) -> dict[str, list[Source]]:
+    records = ncei_records(ledger, requested)
+    surveys = set(records.survey_id)
+    directories = cruise_directories(roots, surveys - completed, surveys) if surveys - completed else {}
+    result = {}
+    for cruise, group in records.groupby("survey_id", sort=False):
+        if cruise in completed:
+            result[cruise] = []
+            continue
+        ship, index = platform_index(group, cruise)
+        inputs = []
+        for source in discover(cruise, directories[cruise], historical):
+            tail = source.path.relative_to(source.directory).parts
+            record = platform_record(index, tail)
+            if record is None:
+                continue
+            digest = sha256_file(source.path) if source.path.is_file() else None
+            fields = {"ship": ship, "sha256": digest, "source_url": record.source_url,
+                      "expected_bytes": int(record.bytes), "expected_sha256": record.sha256}
+            if digest is not None and source.bytes == record.bytes and digest == record.sha256:
+                fields["sonar"] = identify_sonar(source.path, source.mb_format, "/".join(tail))
+            else:
+                fields.update(disposition="download_mismatch", disposition_reason="Source differs from download record")
+            inputs.append(replace(source, **fields))
+        result[cruise] = inputs
+    return result
+
+
+def jsonl_records(ledger: Path):
+    with ledger.open() as stream:
+        for line in stream:
+            if not line.endswith("\n"):
+                break  # Downloader may be appending the last record.
+            yield json.loads(line)
+
+
+def verified_sources(records, archive: str, requested: set[str], format_reader,
+                     completed: Set[str]) -> dict[str, list[Source]]:
+    result = defaultdict(list)
+    for cruise, path, row in records:
+        if row["status"] != "ok" or (requested and cruise not in requested):
+            continue
+        if cruise in completed:
+            result.setdefault(cruise, [])
+            continue
+        if not path.is_file() or path.stat().st_size != row["bytes"] or sha256_file(path) != row["sha256"]:
+            continue
+        relpath = Path(cruise) / path.name
+        fmt, note = format_reader(path)
+        result[cruise].append(Source(
+            cruise, path, path.parent, relpath, len(result[cruise]), file_key(relpath), fmt, note, row["bytes"],
+            archive=archive, sonar=identify_sonar(path, fmt, path.name), sha256=row["sha256"], license=row.get("license"),
+            source_url=row["source_url"], expected_bytes=row["bytes"], expected_sha256=row["sha256"],
+        ))
+    return dict(result)
+
+
+def pangaea_sources(ledger: Path, roots: list[Path], requested: set[str], _historical: Path,
+                     completed: Set[str] = frozenset()) -> dict[str, list[Source]]:
+    root, = roots
+    latest = {(row["survey_id"], row["source_url"]): row for row in jsonl_records(ledger)}
+
+    def entries():
+        for (cruise, source_url), row in sorted(latest.items()):
+            if requested and cruise not in requested:
+                continue
+            if not re.fullmatch(r"pangaea:\d+", cruise):
+                raise ValueError(f"invalid PANGAEA cruise key: {cruise!r}")
+            doi = cruise.split(":")[1]
+            url = urlsplit(source_url)
+            if (url.scheme, url.netloc) != ("https", "download.pangaea.de"):
+                continue  # The download log also records DOI landing-page metadata.
+            parent, _, encoded_name = url.path.rpartition("/")
+            name = unquote(encoded_name)
+            if parent != f"/dataset/{doi}/files" or (
+                not name or Path(name).name != name or name in {".", ".."}
+            ):
+                raise ValueError(f"invalid PANGAEA source URL: {source_url!r}")
+            path = root / doi / name
+            if is_swath_file(path) or path.suffix.lower() in PANGAEA_FORMATS:
+                yield cruise, path, row
+
+    return verified_sources(entries(), "pangaea", requested, pangaea_format, completed)
+
+
+def mgds_sources(ledger: Path, roots: list[Path], requested: set[str], _historical: Path,
+                 completed: Set[str] = frozenset()) -> dict[str, list[Source]]:
+    root, = roots
+    latest = {row["data_uid"]: row for row in jsonl_records(ledger)}
+    entries = {}
+    for row in latest.values():
+        if row["status"] == "ok":
+            survey, name = row["survey"], Path(row["path"]).name
+            if Path(survey).name != survey or survey in {".", ".."}:
+                raise ValueError(f"invalid MGDS survey: {survey!r}")
+            entries[f"mgds:{survey}", root / survey / name] = row
+    return verified_sources(((cruise, path, row) for (cruise, path), row in sorted(entries.items())),
+                            "mgds", requested, format_of, completed)
+
+
+READERS = {"ncei": ncei_sources, "pangaea": pangaea_sources, "mgds": mgds_sources}
+
+
+def archive_of(cruise: str) -> str:
+    prefix, separator, _ = cruise.partition(":")
+    return prefix if separator and prefix in READERS else "ncei"

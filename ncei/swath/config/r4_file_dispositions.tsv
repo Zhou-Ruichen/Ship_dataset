@@ -1,0 +1,14 @@
+cruise	filekey	file_ordinal	relpath	raw_bytes	disposition	reason
+RC04	595c679139fd47ed	0	RC04/level_00/RC04_RAW_EM304/0000_20230513_175009.kmall.gz	33462088	excluded_decode_consistency	ValueError: U0/U3 value mismatch in lon
+RC04	b6313a61041d0d59	1	RC04/level_00/RC04_RAW_EM304/0001_20230513_182009.kmall.gz	33473161	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	1f320b461f01e806	2	RC04/level_00/RC04_RAW_EM304/0002_20230513_185009.kmall.gz	33439837	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	afcfbdaad51d3de3	3	RC04/level_00/RC04_RAW_EM304/0003_20230513_192009.kmall.gz	33448297	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	d9107c40ef4c7696	4	RC04/level_00/RC04_RAW_EM304/0004_20230513_195009.kmall.gz	31289644	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	98a814c992056654	5	RC04/level_00/RC04_RAW_EM304/0005_20230513_202009.kmall.gz	33481379	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	d4b7a7421c57a5aa	6	RC04/level_00/RC04_RAW_EM304/0006_20230513_205009.kmall.gz	33492319	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	7ebb937f92562b63	7	RC04/level_00/RC04_RAW_EM304/0007_20230513_212010.kmall.gz	33466249	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	b5ca45ae784df564	8	RC04/level_00/RC04_RAW_EM304/0008_20230513_215010.kmall.gz	33463868	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	52ca7203b3de6dd9	9	RC04/level_00/RC04_RAW_EM304/0009_20230513_222010.kmall.gz	33465252	excluded_decode_consistency	ValueError: U0/U3 value mismatch in lon
+RC04	c7dbb41157517013	10	RC04/level_00/RC04_RAW_EM304/0010_20230513_225010.kmall.gz	33809709	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+RC04	a6e839747e274b0b	11	RC04/level_00/RC04_RAW_EM304/0011_20230513_232010.kmall.gz	31849732	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
+REM-02MV	b45a10fbf8b7ac77	0	REM-02MV/15020141.all	74010552	excluded_non_swath_product	swath_boxavg processed product with a misleading .all suffix

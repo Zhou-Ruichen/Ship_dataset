@@ -252,6 +252,14 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
 
             self.assertEqual(cli.main(["qc", "--input-root", str(inputs), "--qc-output-root", str(outputs),
                                        "--data-root", str(root), "--unit", "file", "--rule", "tvu"]), 0)
+            group_path, grouped_output = root / "groups.parquet", root / "grouped"
+            names = ["first", "second", "target", "third"]
+            pd.DataFrame(dict(cruise=names, group_id=names, adopted=True)).to_parquet(group_path, index=False)
+            self.assertEqual(cli.main(["qc", "--input-root", str(inputs), "--qc-output-root", str(grouped_output),
+                                       "--data-root", str(root), "--unit", "file", "--rule", "tvu",
+                                       "--survey-groups", str(group_path)]), 0)
+            for name in ("combined_cells_1min.parquet", "residual_summary.parquet"):
+                assert_frame_equal(pd.read_parquet(outputs / name), pd.read_parquet(grouped_output / name))
             actions = pd.read_parquet(outputs / "unit_actions.parquet").set_index("unit_id")
             segments = pd.read_parquet(outputs / "segments/round_02.parquet")
             target = pd.read_parquet(outputs / "cells_1min/target.parquet")
