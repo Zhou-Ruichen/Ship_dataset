@@ -216,7 +216,7 @@ under `<output-root>/_tmp/<cruise>/` and are removed after the checkpoint.
 Formats with adopted pings contribute to L2 source labels such as
 `ncei_mb41_mb58` and `mb41_mb58`.
 Unsupported files remain listed and the supported files can produce L2.
-For MB56, MB58 and MB121, an `mblist` exit of −11 or −6 sets file status
+For any supported format, an `mblist` exit of −11 or −6 sets file status
 `mblist_crash`; the return code and diagnostics are written to
 `mblist_returncode` and `error_detail` in `files.parquet`. No soundings or
 version coverage from that file are used. The cruise can complete if other
@@ -291,6 +291,13 @@ products and checkpoints are retained. Use the same input roots, exclusions,
 and aggregation parameters as the original run.
 
 ## Cross-cruise quality control
+
+For an incremental run, `--external-cruise-cells` adds frozen reference rows
+without changing their actions or including them in the output grids. Supply
+one row per outside cruise and cell, with columns `cruise_id`, `cell` (the
+internal encoded cell key), `depth_m` (median file-cell depth), and `sigma_m`
+(median file-cell IQR divided by 1.349). These rows and the other active target
+cruises each receive one vote per cell; the target cruise is left out.
 
 Run on a completed swath rebuild with file cells. Select the rule to apply;
 each run evaluates both rules on the same evidence at each round.

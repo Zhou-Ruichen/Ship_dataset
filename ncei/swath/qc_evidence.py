@@ -21,12 +21,14 @@ STAT_COLUMNS = (
 
 
 def cross_cruise_residuals(cells: pd.DataFrame, min_other_groups: int, *, file_cells: bool,
-                          include_cell_iqr: bool = False) -> pd.DataFrame:
+                          include_cell_iqr: bool = False, external_cruises: pd.DataFrame | None = None) -> pd.DataFrame:
     """Give each other cruise one cell value, even when it supplies several files."""
     depths = cells[["cell", "cruise", "depth_m"]]
     if include_cell_iqr:
         depths = depths.assign(sigma_m=cells["iqr_depth_m"].fillna(0) / NORMAL_IQR if "iqr_depth_m" in cells else 0.0)
     reference = depths.groupby(["cell", "cruise"], sort=False, as_index=False).median() if file_cells else depths
+    if external_cruises is not None:
+        reference = pd.concat([reference, external_cruises[reference.columns]], ignore_index=True)
     reference = reference.loc[reference.cell.duplicated(keep=False)]
     overlap = depths.loc[depths.cell.isin(reference.cell)]
     residuals = leave_one_group_out_residuals(
@@ -47,10 +49,11 @@ def tvu(depth, config: dict):
 
 
 def depth_evidence(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, min_other_groups: int,
-                   *, file_cells: bool) -> pd.DataFrame:
+                   *, file_cells: bool, external_cruises: pd.DataFrame | None = None) -> pd.DataFrame:
     use_cell_iqr = config.get("use_cell_iqr", False)
     cap_own_sigma = use_cell_iqr and config.get("cap_own_sigma_at_reference", False)
-    loo = cross_cruise_residuals(cells, min_other_groups, file_cells=file_cells, include_cell_iqr=use_cell_iqr)
+    loo = cross_cruise_residuals(cells, min_other_groups, file_cells=file_cells, include_cell_iqr=use_cell_iqr,
+                                 external_cruises=external_cruises)
     independent = residuals_to_cell_reference(
         cells[["cell", "depth_m"]].reset_index(names="row"), jamstec,
         "depth_m", "jamstec_reference_m", cell_cols="cell", how="inner",

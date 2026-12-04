@@ -142,6 +142,26 @@ class StandardQualityTest(unittest.TestCase):
                              ("mblist_crash", "failed", 1))
             self.assertFalse(list(output.rglob("*.parquet")))
 
+    def test_mb32_navigation_crash_keeps_the_readable_file(self):
+        bad = source("bad.mb32", 32)
+        good = source("good.mb32", 32)
+        frame = pd.DataFrame(dict(lon=[134.], lat=[38.], depth_raw=[2500.],
+                                  native_quality_state=["good"], epoch_us=[1_000_000],
+                                  ping_navigation_record_index=[0], valid_ping_navigation=[True]))
+        frame.attrs.update(n_source_pings=1, navigation=pd.DataFrame(
+            dict(epoch_us=[1_000_000], ping_navigation_record_index=[0], ping_lon=[134.],
+                 ping_lat=[38.], valid_ping_navigation=[True])))
+        with TemporaryDirectory() as name, patch.object(
+            pipeline, "decode", side_effect=[decode.MblistCrashError(-11, "navigation listing crash"), frame],
+        ):
+            rows, summary = pipeline.process_cruise(bad.cruise, [bad, good], Path(name), {}, 1)
+            self.assertEqual([row["status"] for row in rows], ["mblist_crash", "ok"])
+            self.assertEqual(rows[0]["mblist_returncode"], -11)
+            self.assertEqual((summary["status"], summary["n_mblist_crash"], summary["n_cells"]),
+                             ("completed", 1, 1))
+            cells, _, _ = qc_products.read_swath(Path(name), file_cells=True)
+            self.assertEqual(cells.depth_m.tolist(), [2500.])
+
     def test_unlabelled_gsf_requires_evidence(self):
         raw, gsf = source("reson/T.XTF.mb84.gz", 84), source("reson/T.gsf.mb121.gz", 121)
         for tide, expected, loser in [(0.0, "conversion", gsf), (-0.83, "processed_evidence", raw)]:

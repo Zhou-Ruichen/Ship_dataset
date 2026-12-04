@@ -37,6 +37,21 @@ def read_jamstec(path: Path) -> pd.DataFrame:
     return pd.DataFrame({"cell": cell_keys(frame), "jamstec_reference_m": frame.ship_depth_m})
 
 
+def read_external_cruises(path: Path, cruise_names: pd.Index) -> pd.DataFrame:
+    frame = pd.read_parquet(path, columns=["cell", "cruise_id", "depth_m", "sigma_m"])
+    lon, lat = decode_cell_key(frame.cell.to_numpy())
+    if not ((lon >= 0) & (lon < 21600) & (lat >= 0) & (lat < 10800)).all():
+        raise ValueError(f"Invalid external cell bins in {path}")
+    if (frame.cruise_id.isna().any() or frame.cruise_id.isin(cruise_names).any()
+            or frame.duplicated(["cell", "cruise_id"]).any()):
+        raise ValueError(f"External references must be unique per cell and outside the target cruises: {path}")
+    if not (np.isfinite(frame.depth_m) & frame.depth_m.gt(0)
+            & np.isfinite(frame.sigma_m) & frame.sigma_m.ge(0)).all():
+        raise ValueError(f"Invalid external depths or spreads in {path}")
+    codes, _ = pd.factorize(frame.pop("cruise_id"))
+    return frame.assign(cruise=codes.astype("int32") + len(cruise_names), cell=frame.cell.astype("int32"))
+
+
 def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False
                ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Index]:
     directory = root / ("file_cells_1min" if file_cells else "cells_1min")

@@ -155,7 +155,7 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | MblistC
         except GzipCorruptionError as error:
             row.update(gzip_source_integrity(source, ledger), error_detail="".join(traceback.format_exception(error)))
         except MblistCrashError as error:
-            isolated = isolate_mblist_crashes and source.mb_format in {56, 58, 121}
+            isolated = isolate_mblist_crashes and source.supported
             row.update(status="mblist_crash" if isolated else "failed", mblist_returncode=error.returncode,
                        error_detail="".join(traceback.format_exception(error)))
         except (ValueError, OSError, RuntimeError) as error:

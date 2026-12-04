@@ -35,20 +35,27 @@ def add_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--exclude-file-cells", type=Path, help="File mode: Parquet keyed by cruise, filekey and cell_id.")
     command.add_argument("--exclude-cruise-files", type=Path,
                          help="File mode: TSV listing every file of each excluded cruise, with a reason code.")
+    command.add_argument("--external-cruise-cells", type=Path,
+                         help="Frozen other-cruise cells (cell, cruise_id, depth_m, sigma_m), used only as references.")
 
 
-def evaluate_round(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, *, file_cells: bool):
-    overlap = qc_evidence.depth_evidence(cells, jamstec, config["tvu"], config["min_other_groups"], file_cells=file_cells)
+def evaluate_round(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, *, file_cells: bool,
+                   external_cruises: pd.DataFrame | None = None):
+    overlap = qc_evidence.depth_evidence(cells, jamstec, config["tvu"], config["min_other_groups"],
+                                         file_cells=file_cells, external_cruises=external_cruises)
     overlap, segments = qc_evidence.identify_segments(cells, overlap, config["tvu"], file_cells=file_cells)
     evidence = qc_evidence.summarize_units(cells, overlap, segments, config["tvu"])
     return qc_evidence.evaluate_rules(evidence, config), overlap, segments
 
 
-def decision_rounds(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, policy: str, *, file_cells: bool):
+def decision_rounds(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, policy: str, *, file_cells: bool,
+                    external_cruises: pd.DataFrame | None = None):
     """Retain exclusions across rounds and recompute evidence only after exclusions change."""
     active = cells
     for number in range(1, config["max_rounds"] + 1):
-        decisions, evidence, segments = evaluate_round(active, jamstec, config, file_cells=file_cells)
+        decisions, evidence, segments = evaluate_round(
+            active, jamstec, config, file_cells=file_cells, external_cruises=external_cruises
+        )
         excluded = decisions.index[decisions[f"{policy}_action"].eq("exclude")]
         status = ("stable" if not len(excluded) else "all_units_excluded" if len(excluded) == len(decisions) else
                   "round_limit" if number == config["max_rounds"] else "continue")
@@ -139,12 +146,15 @@ def run(args: argparse.Namespace) -> int:
         print(f"Cruise exclusions: excluded {n_cruise_removed:,} file-cell rows before comparisons", flush=True)
     units = qc_products.add_source_metadata(root, units, file_cells=file_cells)
     jamstec = qc_products.read_jamstec(reference_path)
+    external_path = args.external_cruise_cells
+    external_cruises = (qc_products.read_external_cruises(external_path, cruise_names)
+                        if external_path is not None else None)
     print(f"{args.unit}: {cells.unit.nunique():,} units; {len(cells):,} {args.unit}-cell rows", flush=True)
 
     action_history, round_history, summaries = [], [], []
     initial_overlap = None
     for number, status, active, decisions, evidence, segments in decision_rounds(
-        cells, jamstec, config, args.rule, file_cells=file_cells,
+        cells, jamstec, config, args.rule, file_cells=file_cells, external_cruises=external_cruises,
     ):
         if number == 1:
             evidence_cols = ["loo_residual_m", "jamstec_residual_m", "loo_inconsistent", "jamstec_inconsistent"]
@@ -182,7 +192,8 @@ def run(args: argparse.Namespace) -> int:
     atomic_write_parquet(qc_products.name_units(removed, units, cell_id=True), output / "removed_cells.parquet")
 
     del active, evidence, segments
-    after = qc_evidence.depth_evidence(retained, jamstec, config["tvu"], config["min_other_groups"], file_cells=file_cells)
+    after = qc_evidence.depth_evidence(retained, jamstec, config["tvu"], config["min_other_groups"],
+                                       file_cells=file_cells, external_cruises=external_cruises)
     summaries.extend(residual_summary(after, "retained_recomputed"))
     for prefix in ("loo", "jamstec"):
         column = f"{prefix}_residual_m"
@@ -197,12 +208,15 @@ def run(args: argparse.Namespace) -> int:
         retained, units, cruise_names, output, config, file_cells=file_cells,
     )
     direct_inputs = [config_path, reference_path, *exclusion_paths]
+    if external_path is not None:
+        direct_inputs.append(external_path)
     if (root / "files.parquet").is_file():
         direct_inputs.append(root / "files.parquet")
     if cruise_exclusion:
         direct_inputs.append(cruise_exclusion)
     write_product_manifest(output / "run_parameters.json", {
         "input_root": str(root), "jamstec_reference": str(reference_path), "unit": args.unit,
+        **({"external_cruise_cells": str(external_path.resolve())} if external_path is not None else {}),
         "policy": args.rule, "config_path": str(config_path),
         "config_sha256": hashlib.sha256(config_bytes).hexdigest(), "config": source_config,
         "effective_config": config,
