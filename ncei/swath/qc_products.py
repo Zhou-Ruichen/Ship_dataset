@@ -14,6 +14,7 @@ from _common.cells import cell_centers, cell_id_from_bins, decode_cell_key, enco
 from _common.file_io import atomic_write_parquet
 
 from .aggregation import MBLIST_CRASH_FLAG, PING_TIME_COLUMNS
+from .cross_track import CENTRAL_DEPTH, DEPTH_COLUMNS
 
 DATUM_FIELDS = {
     "has_unknown_tidal_datum": "unknown",
@@ -39,7 +40,11 @@ def read_jamstec(path: Path) -> pd.DataFrame:
 
 def read_external_cruises(path: Path, cruise_names: pd.Index, survey_groups: pd.DataFrame | None = None
                           ) -> pd.DataFrame:
-    frame = pd.read_parquet(path, columns=["cell", "cruise_id", "depth_m", "sigma_m"])
+    with pq.ParquetFile(path) as parquet:
+        columns = ["cell", "cruise_id", "depth_m", "sigma_m"]
+        if CENTRAL_DEPTH in parquet.schema_arrow.names:
+            columns.append(CENTRAL_DEPTH)
+        frame = parquet.read(columns=columns).to_pandas()
     lon, lat = decode_cell_key(frame.cell.to_numpy())
     if not ((lon >= 0) & (lon < 21600) & (lat >= 0) & (lat < 10800)).all():
         raise ValueError(f"Invalid external cell bins in {path}")
@@ -89,7 +94,8 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False,
                 time_cols = PING_TIME_COLUMNS if file_cells and set(PING_TIME_COLUMNS) <= schema else []
                 spread_cols = ["iqr_depth_m"] if include_cell_iqr and "iqr_depth_m" in schema else []
                 flags = [MBLIST_CRASH_FLAG] if MBLIST_CRASH_FLAG in schema else []
-                frame = parquet.read(columns=[*required, *time_cols, *spread_cols, *flags]).to_pandas()
+                diagnostic_cols = [name for name in DEPTH_COLUMNS if file_cells and name in schema]
+                frame = parquet.read(columns=[*required, *time_cols, *spread_cols, *flags, *diagnostic_cols]).to_pandas()
             keys = cell_keys(frame)
             physical = np.isfinite(frame.median_depth_m) & frame.median_depth_m.gt(0) & frame.n_points_pass.gt(0)
             bins = frame.lon_bin.between(0, 21_599) & frame.lat_bin.between(0, 10_799)
@@ -102,6 +108,8 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False,
                 "unit": np.int32(unit), "cruise": np.int32(cruise), "cell": keys,
                 "depth_m": frame.median_depth_m, "n_points": frame.n_points_pass.astype("int64"),
             })
+            if diagnostic_cols:
+                product[diagnostic_cols] = frame[diagnostic_cols]
             if survey_groups is not None:
                 product["survey_group"] = np.int32(survey_groups.at[cruise_name, "group_code"])
             if time_cols:

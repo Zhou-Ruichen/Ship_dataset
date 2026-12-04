@@ -182,7 +182,7 @@ with these four columns. `--no-exclusions` reproduces the numerical navigation
 selection for comparison.
 
 Source navigation is read using `mblist -P1 -L0 -U3 -OMNXYzH` without `-MA`.
-Beam listings use `-MA -U3 -OMN#XYzHF` and `-MA -U0 -OMN#XYzH`.
+Beam listings use `-MA -U3 -OMN#XYzHFDG` and `-MA -U0 -OMN#XYzH`.
 Match U3 groups to navigation in source record order using UTC microseconds,
 the native ping counter, and the reset of the beam index. The good U3 flag
 slots identify the corresponding U0 rows in that same order. Repeated
@@ -259,6 +259,24 @@ status `source_gzip_corrupt`; the other files can produce L2. A failed
 integrity check sets `download_mismatch`, blocks the cruise and enters
 `download_mismatches.parquet` for redownload.
 
+File cells and cruise cells include cross-track statistics for the same selected
+soundings. `mblist D` gives `acrosstrack_m` in metres. `G` gives
+`geometric_acrosstrack_angle_deg`, the arctangent of cross-track distance over
+depth below the transducer. Normalize cross-track distance by the ping's
+port or starboard half-width from U3 slots with finite depth and distance.
+`cross_track_fraction` is signed. A sounding at the outer edge of either
+half-width has absolute fraction 1.
+
+- `min_abs_cross_track_fraction` gives the minimum known absolute fraction
+  in the cell. `n_points_abs_u_gt0p75` and `median_depth_abs_u_gt0p75_m`
+  count and summarize soundings with strict `|u| > 0.75`. A cell is covered
+  only by such soundings when that count equals `n_points_pass`.
+- `n_points_central15` and `median_depth_central15_m` count and summarize
+  soundings with a finite geometric cross-track angle within ±15°.
+  A sector without soundings has count zero and a null median. Soundings
+  with missing geometry still contribute according to the existing selection.
+
+
 ## Reviewed file rules
 
 Supply `--file-dispositions TABLE.tsv` with `cruise`, `filekey`, `disposition`
@@ -286,8 +304,8 @@ the original rule inputs. Start a new output root when changing a table.
 
 | Path below the output root | Contents |
 | --- | --- |
-| `cells_1min/<cruise>.parquet` | Cruise cells: original 23 columns plus q25 and q75 |
-| `file_cells_1min/<cruise>/<filekey>.parquet` | Cells for each file with selected soundings, including both quartiles, `filekey`, and `ping_time_start_us` / `ping_time_end_us` (UTC microseconds of the first and last contributing pings) |
+| `cells_1min/<cruise>.parquet` | Cruise cells: original 23 columns, quartiles and cross-track statistics |
+| `file_cells_1min/<cruise>/<filekey>.parquet` | Cells for each file with selected soundings, including quartiles, cross-track statistics, `filekey`, and `ping_time_start_us` / `ping_time_end_us` (UTC microseconds of the first and last contributing pings) |
 | `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, version and speed diagnostics, ping-time bounds and intervals in UTC integer microseconds |
 | `cruises.parquet` | Cruise status, counts, format intervals and overlaps, MB-System version and environment path, elapsed seconds, the former stage-36 source fields |
 | `download_mismatches.parquet` | Files needing redownload, with source URLs, expected and observed sizes and SHA-256 |
@@ -458,8 +476,21 @@ comparison. The cruise medians are used as stored. File counts and spreads
 are unavailable, so the A and B requirements cannot be established; the
 output assigns C and sets `tier_file_evidence_available=False`.
 
+File QC uses the file-cell cross-track medians to write one diagnostic row
+per file after the supplied file and cell exclusions. For each cell it takes
+one central-depth vote per other survey: the median of that survey's
+central file-cell medians. One other survey is sufficient. The diagnostics
+summarize the outer and central cell residual medians and their separate
+counts of comparable cells. The target survey contributes no reference vote.
+The diagnostics are written before the depth QC rounds. TVU and JAMSTEC
+continue to use the original all-sounding cell depths. Frozen external
+reference rows can supply `median_depth_central15_m` to participate in the
+central reference.
+
+
 | Path below `--qc-output-root` | Contents |
 | --- | --- |
+| `file_cross_track_diagnostics.parquet` | Outer and central residual medians and comparable-cell counts per file, when the input includes cross-track medians |
 | `evidence/round_*.parquet` | Unit cells with a JAMSTEC match or at least one other NCEI cruise; unsupported residuals are null |
 | `segments/round_*.parquet` | Inconsistent NCEI segments, ordering basis, grid bounds and cell ping bounds when available |
 | `actions_by_round.parquet`, `unit_actions.parquet`, `rounds.parquet` | Both decisions with the measured predicates; final dispositions and retained counts; per-round counts |

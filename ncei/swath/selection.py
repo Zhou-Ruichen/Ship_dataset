@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from . import cross_track
+
 PING_ID = ["ping_navigation_record_index", "epoch_us", "native_ping_counter"]
 SELECTION_COLUMN = "point_selected_basic_native_good_valid_ping_navigation"
 SELECTION_RULE = (
@@ -115,4 +117,8 @@ def grid_candidates(beams: pd.DataFrame, identities: set[tuple[int, int, int]], 
     candidate = (basic_checks(lon, lat, np.abs(depth))["point_check_pass_basic"] & clean_good & nav_valid & ~excluded
                  & ~np.asarray(replaced) & ~np.asarray(speed_rejected))
     columns = ["lon", "lat", "depth_raw", "epoch_us"] if include_ping_time else ["lon", "lat", "depth_raw"]
-    return beams.loc[candidate, columns], counts
+    triples = beams.loc[candidate, columns]
+    if cross_track.FRACTION in beams:
+        triples[cross_track.FRACTION] = beams.loc[candidate, cross_track.FRACTION]
+        triples[cross_track.CENTRAL] = beams.loc[candidate, cross_track.ANGLE].abs().le(15)
+    return triples, counts

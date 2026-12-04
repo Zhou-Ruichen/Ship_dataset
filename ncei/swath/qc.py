@@ -15,7 +15,7 @@ from _common.file_io import atomic_write_parquet
 from _common.io_manifest import sha256_file, sha256_files, write_product_manifest
 from _common.overlap_residuals import nmad, safe_rmse
 
-from . import qc_evidence, qc_products
+from . import cross_track, qc_evidence, qc_products
 from .sources import ROOT
 
 DEFAULT_CONFIG = Path(__file__).with_name("config") / "cross_cruise_qc.json"
@@ -167,6 +167,11 @@ def run(args: argparse.Namespace) -> int:
     external_path = args.external_cruise_cells
     external_cruises = (qc_products.read_external_cruises(external_path, input_cruise_names, survey_groups)
                         if external_path is not None else None)
+    if file_cells and set(cross_track.DEPTH_COLUMNS) <= set(cells):
+        cross_track_evidence = qc_evidence.file_cross_track_diagnostics(cells, external_cruises)
+        identity = [name for name in ("cruise_id", "unit_id", "group_id") if name in units]
+        atomic_write_parquet(cross_track_evidence.join(units[identity]), output / "file_cross_track_diagnostics.parquet")
+        cells = cells.drop(columns=cross_track.DEPTH_COLUMNS)
     print(f"{args.unit}: {cells.unit.nunique():,} units; {len(cells):,} {args.unit}-cell rows", flush=True)
 
     action_history, round_history, summaries = [], [], []

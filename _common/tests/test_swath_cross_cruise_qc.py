@@ -8,7 +8,7 @@ import pandas as pd
 from pandas.testing import assert_frame_equal
 
 from _common.cells import encode_cell_key
-from ncei.swath import aggregation, cli, qc, qc_evidence, qc_products, selection
+from ncei.swath import aggregation, cli, cross_track, qc, qc_evidence, qc_products, selection
 
 
 class SwathCrossCruiseQCTest(unittest.TestCase):
@@ -228,6 +228,48 @@ class SwathCrossCruiseQCTest(unittest.TestCase):
         self.assertTrue(first.has_mblist_crash)
         self.assertTrue(combined.loc[20, "has_mblist_crash"])
         self.assertFalse(combined.loc[21, "has_mblist_crash"])
+
+    def test_cross_track_diagnostics_leave_selection_and_qc_unchanged(self):
+        x = pd.Series([-20., -5., 0., 10., 40., -60., -10., 0., np.nan])
+        depth = pd.Series([100.] * 5 + [np.nan, 100., 100., 100.])
+        np.testing.assert_equal(cross_track.fraction(x, depth, pd.Series([0] * 5 + [1] * 4)),
+                                [-1., -.25, 0., .25, 1., np.nan, -1., 0., np.nan])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jamstec = root / qc_products.JAMSTEC_REFERENCE
+            jamstec.parent.mkdir(parents=True)
+            geometry = None
+            for cruise, name, central, outer in [("target", "t", 104., 82.),
+                                                  ("other", "a", 100., 110.),
+                                                  ("other", "b", 120., 130.),
+                                                  ("another", "c", 130., 140.)]:
+                points = pd.DataFrame(dict(lon=[10.] * 3, lat=[-20.] * 3,
+                                           depth_m_positive_down=[central, outer, outer + 2.],
+                                           cross_track_fraction=[.25, -1., 1.], central15=[True, False, False]))
+                product = aggregation.aggregate_cells(points, cruise, [183])
+                original = aggregation.aggregate_cells(points.drop(columns=cross_track.SHARD_COLUMNS), cruise, [183])
+                assert_frame_equal(product[original.columns], original, check_exact=True)
+                columns = ["min_abs_cross_track_fraction", "n_points_abs_u_gt0p75", "n_points_central15",
+                           "median_depth_central15_m", "median_depth_abs_u_gt0p75_m"]
+                self.assertEqual(product[columns].iloc[0].tolist(),
+                                 [.25, 2, 1, central, outer + 1.])
+                geometry = product[["lon_bin", "lat_bin"]]
+                for folder, frame in (("new", product), ("old", original)):
+                    dest = root / folder / "file_cells_1min" / cruise / f"{name}.parquet"
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    frame.to_parquet(dest, index=False)
+            geometry.assign(ship_depth_m=100.).to_parquet(jamstec, index=False)
+            for folder in ("old", "new"):
+                self.assertEqual(cli.main(["qc", "--input-root", str(root / folder),
+                                           "--qc-output-root", str(root / f"qc_{folder}"),
+                                           "--data-root", str(root), "--unit", "file", "--rule", "tvu"]), 0)
+            diagnostic = pd.read_parquet(root / "qc_new/file_cross_track_diagnostics.parquet").set_index("unit_id")
+            target = diagnostic.loc["t"]
+            self.assertEqual((target.n_outer_cells, target.n_central15_cells), (1, 1))
+            self.assertEqual((target.median_outer_residual_m, target.median_central15_residual_m), (-37., -16.))
+            for name in ("unit_actions.parquet", "combined_cells_1min.parquet", "evidence/round_01.parquet"):
+                assert_frame_equal(pd.read_parquet(root / "qc_old" / name), pd.read_parquet(root / "qc_new" / name),
+                                   check_exact=True)
 
     def test_file_cli_retains_review_unit_and_removes_its_inconsistent_segment(self):
         with tempfile.TemporaryDirectory() as temporary:

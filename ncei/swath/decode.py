@@ -15,6 +15,7 @@ import pandas as pd
 
 from _common.mbsystem import PING_NAVIGATION_SCHEMA, read_ping_navigation, timestamp_us
 
+from . import cross_track
 from .sources import ROOT, Source
 
 MBSYSTEM_VERSION = "5.8.3beta16-1d9a52ce+48093946+readfix"
@@ -130,13 +131,16 @@ def navigation_listing(args: list[str], work: Path, *, retain_negative_times: bo
                                 retain_negative_times=retain_negative_times).to_pandas()
 
 
-def read_beams(path: Path, *, include_flag: bool = False) -> pd.DataFrame:
+def read_beams(path: Path, *, include_flag: bool = False, include_geometry: bool = False) -> pd.DataFrame:
     """Parse listing floats with the same rounding as Python float()."""
     columns = [*BEAM_COLUMNS, "mbio_flag"] if include_flag else BEAM_COLUMNS
     types = {"epoch": str, "native_ping_counter": "int64", "beam_index": "int64",
              **dict.fromkeys(BEAM_COLUMNS[3:], "float64")}
     if include_flag:
         types["mbio_flag"] = "int16"
+    if include_geometry:
+        columns += [cross_track.ACROSSTRACK, cross_track.ANGLE]
+        types.update(dict.fromkeys((cross_track.ACROSSTRACK, cross_track.ANGLE), "float64"))
     with warnings.catch_warnings():
         warnings.simplefilter("error", pd.errors.ParserWarning)
         try:
@@ -244,7 +248,7 @@ def duplicate_ping_indices(all_beams: pd.DataFrame, good_beams: pd.DataFrame, jo
         retained = []
         for index in group.index:
             start, stop = np.searchsorted(ping_indices, index, side="left"), np.searchsorted(ping_indices, index, side="right")
-            values = all_beams.iloc[start:stop].reset_index(drop=True)
+            values = all_beams.iloc[start:stop, :len(BEAM_COLUMNS) + 1].reset_index(drop=True)
             good_start, good_stop = np.searchsorted(good_positions, [start, stop])
             good = good_beams.iloc[good_start:good_stop].reset_index(drop=True)
             if any(navigation.loc[index, fields].equals(navigation.loc[previous, fields])
@@ -270,12 +274,17 @@ def decode(source: Source, temp: Path, environment: Path = ENVIRONMENT, *,
         for mode in (3, 0):
             path = work / f"u{mode}.tsv"
             include_flag = mode == 3
-            fields = "-O" + ("MN#XYzHF" if include_flag else "MN#XYzH")
+            fields = "-O" + ("MN#XYzHFDG" if include_flag else "MN#XYzH")
             run_listing([*args, "-MA", f"-U{mode}", fields, f"-X{path}"], stdout=subprocess.DEVNULL)
-            frames.append(read_beams(path, include_flag=include_flag))
+            frames.append(read_beams(path, include_flag=include_flag, include_geometry=include_flag))
             path.unlink()
         beams = join_beams(*frames, navigation, classify_flags=source.mb_format in MBIO_FLAG_FORMATS)
         duplicates = duplicate_ping_indices(*frames, beams, navigation)
+        for column in (cross_track.ACROSSTRACK, cross_track.ANGLE):
+            beams[column] = frames[0][column].to_numpy()
+        beams[cross_track.FRACTION] = cross_track.fraction(
+            beams[cross_track.ACROSSTRACK], beams.depth_raw, beams.ping_navigation_record_index,
+        )
         if retain_navigation:
             beams["mbio_flag"] = frames[0].mbio_flag.to_numpy()
             multiplicity = np.zeros(len(navigation), dtype=np.int64)

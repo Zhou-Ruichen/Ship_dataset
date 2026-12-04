@@ -10,6 +10,7 @@ from _common.file_disposition import apply_priority_action
 from _common.overlap_residuals import leave_one_group_out_residuals, nmad, residuals_to_cell_reference, safe_rmse
 
 from .aggregation import PING_TIME_COLUMNS
+from .cross_track import CENTRAL_DEPTH, OUTER_DEPTH
 
 NORMAL_IQR = 1.349
 STAT_COLUMNS = (
@@ -46,6 +47,32 @@ def cross_cruise_residuals(cells: pd.DataFrame, min_other_groups: int, *, file_c
         residuals["loo_reference_sigma_m"] = spreads.reference_median
     return residuals
 
+
+
+def file_cross_track_diagnostics(cells: pd.DataFrame, external_cruises: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Use each other survey's median of central file-cell depths as one vote."""
+    group = "survey_group" if "survey_group" in cells else "cruise"
+    keys = ["cell", group]
+    reference_columns = [*keys, CENTRAL_DEPTH]
+    central = cells.loc[cells[CENTRAL_DEPTH].notna(), reference_columns]
+    reference = central.groupby(keys, sort=False, as_index=False).median()
+    if external_cruises is not None and CENTRAL_DEPTH in external_cruises:
+        depth = external_cruises[CENTRAL_DEPTH]
+        outside = external_cruises.loc[np.isfinite(depth) & depth.gt(0), reference_columns]
+        reference = pd.concat([reference, outside], ignore_index=True)
+    targets = cells.loc[cells[CENTRAL_DEPTH].notna() | cells[OUTER_DEPTH].notna(),
+                        ["unit", *keys, CENTRAL_DEPTH, OUTER_DEPTH]]
+    queries = targets[reference_columns].drop_duplicates(keys)
+    comparison = leave_one_group_out_residuals(queries, CENTRAL_DEPTH, group, reference=reference, cell_col="cell")
+    targets = targets.merge(queries[keys].join(comparison.reference_median), on=keys, validate="many_to_one")
+    residuals = targets[[OUTER_DEPTH, CENTRAL_DEPTH]].sub(targets.reference_median, axis=0)
+    summary = residuals.groupby(targets.unit, sort=False).agg(
+        n_outer_cells=(OUTER_DEPTH, "count"), median_outer_residual_m=(OUTER_DEPTH, "median"),
+        n_central15_cells=(CENTRAL_DEPTH, "count"), median_central15_residual_m=(CENTRAL_DEPTH, "median"),
+    ).reindex(pd.Index(cells.unit.unique(), name="unit"))
+    counts = ["n_outer_cells", "n_central15_cells"]
+    summary[counts] = summary[counts].fillna(0).astype("int64")
+    return summary
 
 def tvu(depth, config: dict):
     return np.hypot(config["a_m"], config["b"] * depth)
