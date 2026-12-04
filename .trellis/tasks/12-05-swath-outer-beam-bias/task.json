@@ -3,7 +3,7 @@
   "name": "swath-outer-beam-bias",
   "title": "多波束外侧声束系统偏差测量",
   "description": "在 r3 swath 重叠格上按横向声束位置统计残差，判断外侧束系统偏差是否影响 1 弧分格，并给出 r4 处理建议",
-  "status": "planning",
+  "status": "completed",
   "dev_type": null,
   "scope": null,
   "package": null,
@@ -11,7 +11,7 @@
   "creator": "Ruichen Zhou",
   "assignee": "Ruichen Zhou",
   "createdAt": "2026-12-05",
-  "completedAt": null,
+  "completedAt": "2026-12-05",
   "branch": null,
   "base_branch": "main",
   "worktree_path": null,
@@ -21,6 +21,6 @@
   "children": [],
   "parent": "11-27-global-coverage-r3",
   "relatedFiles": [],
-  "notes": "",
+  "notes": "A2完成：50航次1423文件，184,367,496个r3采用束；逐文件采用数和格中位重现一致，完整航次/合并格最大中位差0m。新增EW0301/EW0310/EW0409/EW0410：MB183横向形变复现但幅度、方向随航次变化，建议按航次/文件时段处理。统一55°截束失去完整合并样本13.64%格，同批平坦格|r|P95 37.11→38.08m。全库确认4080纯外侧格为0.02063%下界，不外推样本15.56%。完整证据和A1字段建议见result.md，产物data3 swath_outer_beam_20261205。",
   "meta": {}
 }
