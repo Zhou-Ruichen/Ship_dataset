@@ -288,7 +288,7 @@ the original rule inputs. Start a new output root when changing a table.
 | --- | --- |
 | `cells_1min/<cruise>.parquet` | Cruise cells: original 23 columns plus q25 and q75 |
 | `file_cells_1min/<cruise>/<filekey>.parquet` | Cells for each file with selected soundings, including both quartiles, `filekey`, and `ping_time_start_us` / `ping_time_end_us` (UTC microseconds of the first and last contributing pings) |
-| `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, version and speed diagnostics, ping-time bounds in UTC integer microseconds |
+| `files.parquet` | Source keys, paths, formats, status, raw bytes, beam/quality/selection counts, version and speed diagnostics, ping-time bounds and intervals in UTC integer microseconds |
 | `cruises.parquet` | Cruise status, counts, format intervals and overlaps, MB-System version and environment path, elapsed seconds, the former stage-36 source fields |
 | `download_mismatches.parquet` | Files needing redownload, with source URLs, expected and observed sizes and SHA-256 |
 | `run_parameters.json` | Archive inputs, selection rule, rule-table paths and SHA-256, quality parameters, MB-System environment, code commit |
@@ -361,6 +361,11 @@ in several roots. NCEI surveys in a single-archive run each keep their own group
 when the file path and byte size match. `--survey-metadata` supplies `cruise`,
 `ship`, and optional `sonar` or documented `version_role` for source metadata
 missing from the manifests. Matching by time requires a known ship and sonar.
+New file manifests split ping intervals at gaps of at least one day. For
+legacy manifests with only a first and last time, temporal matching uses file
+spans up to seven days. The longer spans include misplaced timestamps that
+would connect different surveys of the same vessel. Exact content matches
+use the recorded size and digest regardless of the time span.
 
 ## Cross-cruise quality control
 

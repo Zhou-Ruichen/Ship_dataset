@@ -4,6 +4,21 @@ from __future__ import annotations
 
 from itertools import combinations
 
+import numpy as np
+
+DAY_US = 86_400_000_000
+
+
+
+def ping_intervals(times: np.ndarray) -> list[list[int]]:
+    """Record occupied ping intervals without bridging day-long gaps."""
+    times = np.sort(times[times >= 0])
+    if not len(times):
+        return []
+    breaks = np.flatnonzero(np.diff(times) >= DAY_US)
+    return [[int(start), int(end)] for start, end in zip(
+        times[np.r_[0, breaks + 1]], times[np.r_[breaks, len(times) - 1]],
+    )]
 
 def interval_union(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
     merged = []

@@ -9,10 +9,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 from pandas.testing import assert_frame_equal
 
-from ncei.swath import census, exclusions, file_rules, pipeline, qc_evidence, qc_products, sonars, sources, survey_groups
+from ncei.swath import census, exclusions, file_rules, format_times, pipeline, qc_evidence, qc_products, sonars, sources, survey_groups
 
 
 class MultiArchiveSwathTest(unittest.TestCase):
@@ -125,6 +126,22 @@ class MultiArchiveSwathTest(unittest.TestCase):
             cells, _, names = qc_products.read_swath(root, file_cells=False, survey_groups=groups)
             self.assertEqual(set(names), {"mgds:B", "C", "D", "mgds:E"})
             self.assertTrue(qc_evidence.cross_cruise_residuals(cells, 1, file_cells=False).n_other_groups.eq(3).all())
+
+    def test_stray_timestamp_does_not_make_a_continuous_survey_interval(self):
+        day = format_times.DAY_US
+        times = np.array([3, 380 * day, 380 * day + 10])
+        intervals = format_times.ping_intervals(times)
+        self.assertEqual(intervals, [[3, 3], [380 * day, 380 * day + 10]])
+        files = pd.DataFrame(dict(cruise=["A", "mgds:B"], archive=["ncei", "mgds"], ship="Ship",
+                                  sonar="em122", sha256=["a", "b"], raw_bytes=10,
+                                  ping_time_start_us=[3, 90 * day], ping_time_end_us=[380 * day+10, 90 * day+20]))
+        self.assertEqual(list(survey_groups.edges(files)), [])
+        files["ping_intervals_us"] = [intervals, None]
+        self.assertEqual(list(survey_groups.edges(files)), [])
+        files.loc[1, ["ping_time_start_us", "ping_time_end_us"]] = [380 * day, 380 * day + 10]
+        left, right, reason = next(survey_groups.edges(files))
+        self.assertEqual({left, right}, {"A", "mgds:B"})
+        self.assertEqual(reason, "same_ship_sonar_and_overlapping_pings")
 
     def test_group_votes_preserve_ncei_and_omit_other_ids_of_target_survey(self):
         cells = pd.DataFrame(dict(cruise=[0, 0, 1, 2, 3], cell=1, depth_m=[100., 110., 130., 200., 400.],

@@ -12,13 +12,14 @@ import pyarrow.parquet as pq
 
 from _common.file_io import atomic_write_parquet
 
-from .format_times import interval_union
+from .format_times import DAY_US, interval_union
 from .sonars import FORMAT_SONARS, sonar_model
 from .sources import archive_of, ncei_records, platform_index, platform_record
 from .versions import ROLE_PRIORITY
 
 FILE_COLUMNS = ["cruise", "status", "n_selected", "raw_bytes", "source_path", "relpath", "mb_format", "version_role",
-                "ping_time_start_us", "ping_time_end_us", "archive", "ship", "sonar", "sha256"]
+                "ping_time_start_us", "ping_time_end_us", "ping_intervals_us", "archive", "ship", "sonar", "sha256"]
+MAX_LEGACY_SPAN_US = 7 * DAY_US
 GROUP_COLUMNS = ["archive", "cruise", "group_id", "match_basis", "matched_cruises", "adopted", "adoption_reason"]
 
 
@@ -71,6 +72,16 @@ def ship_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name)
 
 
+
+def file_time_intervals(row):
+    available = getattr(row, "ping_intervals_us", None)
+    if pd.api.types.is_list_like(available):
+        return available
+    start, end = row.ping_time_start_us, row.ping_time_end_us
+    if pd.notna(start) and pd.notna(end) and 0 <= end - start <= MAX_LEGACY_SPAN_US:
+        return [(start, end)]
+    return []
+
 def edges(files: pd.DataFrame):
     """Yield cruise pairs with identical file bytes or overlapping ship/sonar intervals."""
     identity = ["sha256", "raw_bytes"]
@@ -82,17 +93,15 @@ def edges(files: pd.DataFrame):
             if left.archive != right.archive:
                 yield left.cruise, right.cruise, "identical_sha256_and_bytes"
 
-    fields = ["ship", "sonar", "ping_time_start_us", "ping_time_end_us"]
-    available = files.dropna(subset=fields)
+    available = files.dropna(subset=["ship", "sonar"])
     available = available.assign(ship=available.ship.map(ship_key), sonar=available.sonar.str.casefold())
     for _, rows in available.groupby(["ship", "sonar"], sort=False):
         if rows.archive.nunique() < 2:
             continue
         intervals = []
         for (cruise, archive), lines in rows.groupby(["cruise", "archive"], sort=False):
-            intervals.extend((start, end, cruise, archive) for start, end in interval_union(list(zip(
-                lines.ping_time_start_us, lines.ping_time_end_us,
-            ))))
+            merged = interval_union([tuple(span) for line in lines.itertuples() for span in file_time_intervals(line)])
+            intervals.extend((start, end, cruise, archive) for start, end in merged)
         active = []
         for start, end, cruise, archive in sorted(intervals):
             active = [line for line in active if line[0] >= start]

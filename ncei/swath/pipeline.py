@@ -28,7 +28,7 @@ from .decode import ENVIRONMENT_RELATIVE, GzipCorruptionError, MblistCrashError,
 from .quality import SPEED_FIELDS, QualityOptions, apply_edits, archive_esf, clean_source, navigation_speed, read_esf
 from .selection import BOUNDS, COUNTS, DEPTH_COUNTS, SELECTION_RULE, STAGE_COUNTS, depth_counts, depth_sign, grid_candidates
 from .source_summary import source_summary
-from .format_times import format_time_summary
+from .format_times import format_time_summary, ping_intervals
 from .sources import ROOT, Source
 from .sources import OUTPUT as LEGACY_OUTPUT
 from .versions import ROLES, Scan, Version, scan_groups, scan_version, select_versions
@@ -100,6 +100,7 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | MblistC
             beams = decode(source, scratch, environment, retain_navigation=True)
             navigation = beams.attrs.pop("navigation")
             row.update(beams.attrs)
+            row["ping_intervals_us"] = ping_intervals(navigation.epoch_us.to_numpy())
             partial_xtf = partial_xtf_listing(row)
             if isinstance(scan, str):
                 raise ValueError(f"version scan failed:\n{scan}")
