@@ -18,7 +18,7 @@ from _common.cells import compute_bins, decode_cell_key, encode_cell_key
 from _common.file_disposition import apply_rules
 from _common.singlebeam_bias import bias_decision, nmad
 from . import disposition, global_disposition
-from .crossover import GAP_BREAK_DEG
+from .crossover import GAP_BREAK_DEG, time_to_seconds
 from .file_cells import aggregate_points
 
 DERIVED = Path("ncei/derived")
@@ -124,6 +124,21 @@ def load_crossovers(ids, mb):
         pl.Series("tile", west + 36 * south), pl.Series("no_mb", np.isnan(mb.lookup(key))),
         (pl.col("depth_second_m") - pl.col("depth_first_m")).alias("diff_m"),
     )
+
+
+def representative_crossovers(events):
+    """Keep the crossing nearest the centre of each pair's one-minute cell."""
+    x, y = decode_cell_key(events["key"].to_numpy())
+    lon = (x + .5) / 60 - 180
+    lat = (y + .5) / 60 - 90
+    distance2 = ((events["crossing_lon"].to_numpy() - lon) * np.cos(np.deg2rad(lat))) ** 2
+    distance2 += (events["crossing_lat"].to_numpy() - lat) ** 2
+    return (events.with_columns(pl.min_horizontal("first", "second").alias("pair_a"),
+                                pl.max_horizontal("first", "second").alias("pair_b"),
+                                pl.Series("distance2", distance2))
+            .filter((pl.col("depth_first_m") > 0) & (pl.col("depth_second_m") > 0))
+            .sort("distance2", "event").unique(subset=["pair_a", "pair_b", "key"], keep="first")
+            .drop("distance2", "pair_a", "pair_b").sort("event"))
 
 
 def slices(frame, column, size):
@@ -311,7 +326,7 @@ class TrackCrossovers:
         event_time = ev["time"][row, findex]
         raw_xy = points[["lon", "lat"]].to_numpy()
         raw_z = points.depth_m_positive_down.to_numpy()
-        raw_time = points.time.to_numpy().astype("datetime64[ns]").astype(np.int64) / 1e9
+        raw_time = time_to_seconds(points.time)
         raw_to_selected = np.full(len(points), -1, dtype=np.int64)
         raw_to_selected[indices] = np.arange(len(indices))
         changed = np.zeros(len(points), dtype=bool)
@@ -320,29 +335,35 @@ class TrackCrossovers:
         length = np.hypot(dxy[:, 0], dxy[:, 1])
         seg = np.flatnonzero((changed[1:] | changed[:-1]) & (length > 0) & (length <= GAP_BREAK_DEG)
                              & np.isfinite(raw_z[1:]) & np.isfinite(raw_z[:-1]))
-        if not len(seg):
+        tree = cKDTree(xy)
+        matches = []
+        for start in range(0, len(seg), 512):
+            batch = seg[start:start + 512]
+            radius = length[batch] / 2 + 2e-7
+            candidates = tree.query_ball_point((raw_xy[batch] + raw_xy[batch + 1]) / 2, radius)
+            count = np.fromiter(map(len, candidates), dtype=np.int64, count=len(batch))
+            if not count.sum():
+                continue
+            event = np.concatenate(candidates).astype(np.int64)
+            pair = np.repeat(batch, count)
+            delta = xy[event] - raw_xy[pair]
+            unit = dxy[pair] / length[pair, None]
+            along = (delta * unit).sum(axis=1)
+            across = abs(delta[:, 0] * unit[:, 1] - delta[:, 1] * unit[:, 0])
+            fraction = (along / length[pair]).clip(0, 1)
+            model_depth = raw_z[pair] + fraction * (raw_z[pair + 1] - raw_z[pair])
+            model_time = raw_time[pair] + fraction * (raw_time[pair + 1] - raw_time[pair])
+            good = ((across <= 2e-7) & (along >= -2e-7) & (along <= length[pair] + 2e-7)
+                    & (abs(model_depth - depth[event]) <= 0.02)
+                    & (~np.isfinite(event_time[event]) | (abs(model_time - event_time[event]) <= 0.05)))
+            pair, fraction = pair[good], fraction[good]
+            left = np.where(fraction < 1 - 1e-8, raw_to_selected[pair], -1)
+            right = np.where(fraction > 1e-8, raw_to_selected[pair + 1], -1)
+            if len(pair):
+                matches.append(np.column_stack([event[good], left, right]))
+        if not matches:
             return np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.int64)
-        radius = length[seg] / 2 + 2e-7
-        candidates = cKDTree(xy).query_ball_point((raw_xy[seg] + raw_xy[seg + 1]) / 2, radius)
-        count = np.fromiter(map(len, candidates), dtype=np.int64, count=len(seg))
-        if not count.sum():
-            return np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.int64)
-        event = np.concatenate(candidates).astype(np.int64)
-        seg = np.repeat(seg, count)
-        delta = xy[event] - raw_xy[seg]
-        unit = dxy[seg] / length[seg, None]
-        along = (delta * unit).sum(axis=1)
-        across = abs(delta[:, 0] * unit[:, 1] - delta[:, 1] * unit[:, 0])
-        fraction = (along / length[seg]).clip(0, 1)
-        model_depth = raw_z[seg] + fraction * (raw_z[seg + 1] - raw_z[seg])
-        model_time = raw_time[seg] + fraction * (raw_time[seg + 1] - raw_time[seg])
-        good = ((across <= 2e-7) & (along >= -2e-7) & (along <= length[seg] + 2e-7)
-                & (abs(model_depth - depth[event]) <= 0.02)
-                & (~np.isfinite(event_time[event]) | (abs(model_time - event_time[event]) <= 0.05)))
-        event, seg, fraction = event[good], seg[good], fraction[good]
-        left = np.where(fraction < 1 - 1e-8, raw_to_selected[seg], -1)
-        right = np.where(fraction > 1e-8, raw_to_selected[seg + 1], -1)
-        return event, left, right
+        return tuple(np.concatenate(matches).T)
 
     def pdr_support(self, start, end, offset, fold, action):
         event, left, right = self.matched
@@ -679,8 +700,11 @@ def main(argv=None):
     ends = slices(raw, "track", len(tracks))
     events = load_crossovers(ids.join(raw.select("track").unique(), on="track", how="semi"), mb)
     print(f"loaded {len(raw)} file cells and {len(events)} selected-source crossover events", flush=True)
+    n_r3_events = len(events)
     tables = fit_actions(raw, tracks, ends, events)
     pl.from_pandas(pd.concat(tables, ignore_index=True)).drop("track").write_parquet(out / "track_actions.parquet")
+    events = representative_crossovers(events)
+    print(f"{len(events)} representative track-pair/cell crossovers", flush=True)
     actions = [dict(k=t.scale_k.to_numpy(), offset=t.B_offset_m.to_numpy(), A_offset=t.A_offset_m.to_numpy(),
                     A_keep=t.A_action.ne("reject").to_numpy(),
                     B_keep=~t.B_action.isin(["A_reject", "reject_unmatched_scale"]).to_numpy()) for t in tables]
@@ -702,7 +726,8 @@ def main(argv=None):
               "full_fit_fold": FULL, "scale_candidates_and_reciprocals": SCALE_FACTORS,
               "pdr_steps_m": PDR_STEPS.tolist(), "tvu_a_m": 75, "tvu_b": .035, "tvu_multipliers": ARMS,
               "input_paths": [str(path) for path in (MB, QUALITY, CROSS, ENTRY, HEADERS, SWATH, JAMSTEC)],
-              "n_selected_source_crossovers": len(events), "n_tracks": len(tracks), "n_raw_track_cells": len(raw)}
+              "n_selected_source_crossovers": n_r3_events, "n_representative_crossovers": len(events),
+              "n_tracks": len(tracks), "n_raw_track_cells": len(raw)}
     (out / "parameters.json").write_text(json.dumps(params, indent=2) + "\n")
     print(f"completed {out}", flush=True)
     return 0
