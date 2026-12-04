@@ -27,6 +27,7 @@ COMMANDS = {
     "mgd77t-crossovers": ("mgd77t_crossover", "Compute source-indexed MGD77T crossovers."),
     "mgd77t-netcdf": ("mgd77t_netcdf", "Convert or verify complete MGD77T surveys."),
     "source-corrections": ("source_corrections", "Structure source physical-correction states with evidence."),
+    "sb-segment-qc": ("sb_segment_qc", "Evaluate held-out singlebeam scale and segment quality control."),
 }
 
 ALIASES = {
