@@ -31,8 +31,8 @@ run_task verify_navigation.py --cases "$task/frozen_sample_cases.tsv" \
   --output "$work/frozen_navigation" --scratch "$TMPDIR" --environment "$environment" \
   > "$work/frozen_navigation.log" 2>&1
 run_task verify_cli_profile.py --config-root ncei/swath/config --t2-root "$t2" \
-  --data-root "$data" --output "$work/profile_run" --scratch "$TMPDIR" \
-  > "$work/profile_run.log" 2>&1
+  --data-root "$data" --output "$work/profile_committed_run" --scratch "$TMPDIR" \
+  > "$work/profile_committed_run.log" 2>&1
 taskset -c 0-15 /opt/miniforge3/bin/python -m pytest _common/tests/ -q -rs \
   > "$work/pytest_miniforge.log" 2>&1
 taskset -c 0-15 /opt/miniforge3/envs/torch29/bin/python -m pytest _common/tests/ -q -rs \
