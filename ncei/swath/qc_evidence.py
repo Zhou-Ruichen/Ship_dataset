@@ -48,7 +48,6 @@ def cross_cruise_residuals(cells: pd.DataFrame, min_other_groups: int, *, file_c
     return residuals
 
 
-
 def file_cross_track_diagnostics(cells: pd.DataFrame, external_cruises: pd.DataFrame | None = None) -> pd.DataFrame:
     """Use each other survey's median of central file-cell depths as one vote."""
     group = "survey_group" if "survey_group" in cells else "cruise"
@@ -73,6 +72,7 @@ def file_cross_track_diagnostics(cells: pd.DataFrame, external_cruises: pd.DataF
     counts = ["n_outer_cells", "n_central15_cells"]
     summary[counts] = summary[counts].fillna(0).astype("int64")
     return summary
+
 
 def tvu(depth, config: dict):
     return np.hypot(config["a_m"], config["b"] * depth)

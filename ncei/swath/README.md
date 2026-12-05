@@ -276,7 +276,6 @@ half-width has absolute fraction 1.
   A sector without soundings has count zero and a null median. Soundings
   with missing geometry still contribute according to the existing selection.
 
-
 ## Reviewed file rules
 
 Supply `--file-dispositions TABLE.tsv` with `cruise`, `filekey`, `disposition`
@@ -476,17 +475,15 @@ comparison. The cruise medians are used as stored. File counts and spreads
 are unavailable, so the A and B requirements cannot be established; the
 output assigns C and sets `tier_file_evidence_available=False`.
 
-File QC uses the file-cell cross-track medians to write one diagnostic row
-per file after the supplied file and cell exclusions. For each cell it takes
-one central-depth vote per other survey: the median of that survey's
-central file-cell medians. One other survey is sufficient. The diagnostics
-summarize the outer and central cell residual medians and their separate
-counts of comparable cells. The target survey contributes no reference vote.
+File QC writes one cross-track diagnostic row per file after the supplied
+file and cell exclusions. In each cell, each other survey contributes one
+vote equal to the median of its central file-cell medians. One other survey
+is sufficient. The output records `median_outer_residual_m`,
+`median_central15_residual_m`, `n_outer_cells` and `n_central15_cells`.
 The diagnostics are written before the depth QC rounds. TVU and JAMSTEC
 continue to use the original all-sounding cell depths. Frozen external
 reference rows can supply `median_depth_central15_m` to participate in the
 central reference.
-
 
 | Path below `--qc-output-root` | Contents |
 | --- | --- |

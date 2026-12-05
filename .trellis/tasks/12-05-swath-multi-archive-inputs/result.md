@@ -64,3 +64,28 @@ NCEI 增量输入含 3 TB 批的 230 个已完成航次、单独恢复的 RC04�
 产物目录为 `/mnt/data3/ship_work/swath_multi_archive_20261205/`。`ncei_reproduction/`、`rem02mv_rule/` 和 `pilot/` 含文件清单、航次清单和运行参数。`comparison.json` 记录逐值核对。`survey_groups.parquet` 和 `pilot_coverage.tsv` 记录归组和覆盖结果。`d4_3to6tb_snapshot/snapshot.json` 记录增量快照的航次和 UTC 时间。
 
 `run_ncei_reproduction.sh` 接收新输出目录，`resume_pilot.sh` 记录试解码续跑命令，`finish_pilot.sh` 和 `measure.py` 记录归组及核算过程。试解码使用同目录的两份下载台账快照。船名补录和有档案说明的 GSF 处理状态来自 `mgds_surveys.tsv` 和 `pangaea_rank.tsv`，保存在 `survey_metadata.tsv`。输入规则和档案统一入口提交为 `e5a7446`，连续 ping 区间及旧台账判同修正提交为 `c1d19a2`。复算及前五个试解码在提交前从工作树启动，续跑和最终归组使用 `c1d19a2`。
+
+## r4 横向声束诊断
+
+常规解码读取 MB-System `mblist` 的横向距离 `D` 和几何横向角 `G`。每个 ping 对左右舷分别用有限水深声束的最大横向距离归一化，保留 `cross_track_fraction` 的符号。文件格和航次格记录最小 `|u|`，以及外侧 `|u|>0.75`、中央 `|G|≤15°` 两组各自的声束数和水深中位数。逐文件 QC 证据记录两组相对其他调查中央束参照的残差中位数和格数。声束选取和 QC 判定沿用原规则。
+
+用 `ncei.swath run` 复算 A2 样本中的三个 MB183 航次和一个 MB56 航次。按文件和 `cell_id` 对齐 `swath_rebuild_20261120` 的冻结格产品，7,682 份文件格产品和 4 份航次格产品的原 25 列共 5,881,050 个值逐值相等。67 项相关测试通过，新增测试核对了几何归一化、文件残差，以及启用诊断前后的 QC 处置、首轮证据和合并格。
+
+| 航次 | 格产品文件数 | 文件格数 | 航次格数 |
+| --- | ---: | ---: | ---: |
+| EW0207 | 4,378 | 98,320 | 16,010 |
+| EW0310 | 874 | 13,350 | 6,486 |
+| EW0409 | 2,166 | 37,726 | 16,620 |
+| NBP1107 | 264 | 26,987 | 19,743 |
+
+用 A2 的平坦深水格及非 MB183 中央束参照运行 `ncei.swath qc`。下表先逐文件计算外侧与中央的残差中位数之差，再取航次内文件的中位数。生产诊断按格等权，外侧取 `|u|>0.75`，中央取 `|G|≤15°`。A2 的 `mb183_file_profile_differences.tsv` 按声束计算，外侧取 `0.75<|u|≤0.9`，中央取 `|u|≤0.25`。三个航次方向相同，中位数差均小于 10 m。将 A2 的逐声束记录按生产口径重算，逐文件差值与生产诊断在 `1e-10 m` 内相等。
+
+| 航次 | 共同文件数 | 外侧 / 中央格数 | 生产诊断 (m) | A2 共同文件 (m) | A2 表中航次值 (m) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| EW0207 | 85 | 361 / 345 | −40.13 | −37.65 | −37.65 |
+| EW0310 | 28 | 109 / 80 | −119.53 | −110.25 | −110.25 |
+| EW0409 | 14 | 52 / 61 | +26.42 | +29.19 | +28.26 |
+
+核对产物在 `/mnt/data3/ship_work/swath_multi_archive_20261205/cross_track/`，其中 `comparison.tsv` 记录冻结格对照，`profiles.tsv` 记录共同文件比较，`qc_EW*/file_cross_track_diagnostics.parquet` 保存逐文件证据。解码从仓库根目录用 `python -m ncei.swath run --cruises EW0310 EW0409 NBP1107 EW0207 --workers 8 --exclude-pings ncei/derived/swath_rebuild_20261120/excluded_pings.parquet`，将输出写到 `cross_track/swath/`。产物旁的 `check.py` 提供 `grids`、`reference`、`targets` 和 `profiles` 四个核对步骤。`targets` 生成 `inputs_EW*/`，用 `qc --unit file --rule tvu --external-cruise-cells a2_central_reference.parquet` 分别生成 `qc_EW*/` 后运行 `profiles`。
+
+实现提交为 `e263ed5`。解码在提交前用含该实现的工作树启动，产品参数记录启动时的 HEAD `2ed0eee`。QC 核对使用 `e263ed5`。
