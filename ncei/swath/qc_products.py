@@ -15,6 +15,8 @@ from _common.file_io import atomic_write_parquet
 
 from .aggregation import MBLIST_CRASH_FLAG, PING_TIME_COLUMNS
 from .cross_track import CENTRAL_DEPTH, DEPTH_COLUMNS
+from .source_layers import SOURCE_VIEWS, license_terms
+from .sources import archive_of
 
 DATUM_FIELDS = {
     "has_unknown_tidal_datum": "unknown",
@@ -66,7 +68,7 @@ def read_external_cruises(path: Path, cruise_names: pd.Index, survey_groups: pd.
 
 
 def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False,
-               survey_groups: pd.DataFrame | None = None
+               survey_groups: pd.DataFrame | None = None, include_alternates: bool = False
                ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Index]:
     directory = root / ("file_cells_1min" if file_cells else "cells_1min")
     cruise_sources = sorted(directory.iterdir())
@@ -82,7 +84,7 @@ def read_swath(root: Path, *, file_cells: bool, include_cell_iqr: bool = False,
         else:
             continue
         cruise_name = source.name if file_cells else source.stem
-        if survey_groups is not None and not survey_groups.at[cruise_name, "adopted"]:
+        if survey_groups is not None and not include_alternates and not survey_groups.at[cruise_name, "adopted"]:
             continue
         parts = []
         cruise = len(cruise_names)
@@ -230,6 +232,78 @@ def add_source_metadata(root: Path, units: pd.DataFrame, *, file_cells: bool) ->
     return result
 
 
+def add_archive_metadata(root: Path, units: pd.DataFrame) -> pd.DataFrame:
+    """Join attribution from the original file ledger, including legacy NCEI files."""
+    path = root / "files.parquet"
+    schema = pq.read_schema(path).names if path.exists() else ()
+    fields = [name for name in ("archive", "license") if name in schema]
+    result = units.copy()
+    if fields:
+        manifest = pd.read_parquet(path, columns=["cruise", "filekey", *fields]).rename(
+            columns={"cruise": "cruise_id", "filekey": "unit_id"}
+        )
+        result = result.join(manifest.set_index(["cruise_id", "unit_id"]), on=["cruise_id", "unit_id"],
+                             validate="one_to_one")
+    archive = result.cruise_id.map(archive_of)
+    result["archive"] = (result.archive.fillna(archive) if "archive" in result else archive).str.lower()
+    default_license = pd.Series(np.where(result.archive.eq("ncei"), "public_domain", "unknown"), index=units.index)
+    result["license"] = result.license.fillna(default_license) if "license" in result else default_license
+    return result
+
+
+def select_survey_versions(cells: pd.DataFrame) -> pd.DataFrame:
+    """Use one retained version per survey and cell, preferring the adopted cruise."""
+    if "survey_group" not in cells:
+        return cells
+    versions = cells[["survey_group", "cruise", "adopted"]].drop_duplicates()
+    groups = versions.loc[versions.survey_group.duplicated(keep=False), "survey_group"]
+    if groups.empty:
+        return cells
+    shared = cells.survey_group.isin(groups)
+    keys = ["cell", "survey_group", "cruise", "adopted"]
+    choices = (cells.loc[shared, keys].drop_duplicates().sort_values(["adopted", "cruise"], ascending=[False, True])
+               .drop_duplicates(["cell", "survey_group"]).drop(columns="adopted"))
+    eligible = cells.loc[shared].merge(choices, on=keys[:-1], validate="many_to_one")
+    return pd.concat([cells.loc[~shared], eligible], ignore_index=True)
+
+
+def source_sets(cells: pd.DataFrame, column: str) -> pd.Series:
+    """Return sorted, pipe-delimited contributor sets by cell."""
+    pairs = cells[["cell", column]].drop_duplicates()
+    shared = pairs.cell.duplicated(keep=False)
+    single = pairs.loc[~shared].set_index("cell")[column]
+    multiple = pairs.loc[shared].groupby("cell", sort=False)[column].agg(lambda values: "|".join(sorted(values)))
+    return pd.concat([single, multiple])
+
+
+def write_source_grids(retained: pd.DataFrame, full: pd.DataFrame, full_cruise: pd.DataFrame,
+                       units: pd.DataFrame, output: Path, config: dict) -> int:
+    target = output / "combined_cells_1min.parquet"
+    for view in SOURCE_VIEWS:
+        if view.suffix:
+            mask = view.permits(units).to_numpy()[retained.unit]
+            cells = select_survey_versions(retained.loc[mask])
+            cruise = grid_statistics(cells, ["cruise", "cell"], file_cells=True)
+        else:
+            cells, cruise = full, full_cruise
+        combined = grid_statistics(cells, ["cell"], file_cells=True)
+        combined["median_depth_m"] = combined.cell.map(cruise.groupby("cell", sort=False).median_depth_m.median())
+        sources = cells[["cell", "unit"]].drop_duplicates().assign(
+            archive=lambda rows: units.archive.to_numpy()[rows.unit],
+            license=lambda rows: units.license.to_numpy()[rows.unit],
+        )
+        combined = combined.assign(
+            source_archives=combined.cell.map(source_sets(sources, "archive")),
+            source_licenses=combined.cell.map(source_sets(sources, "license")),
+            has_mgds=combined.cell.isin(sources.loc[sources.archive.eq("mgds"), "cell"]),
+            has_cc_by_nc_sa=combined.cell.isin(sources.loc[
+                license_terms(sources.license).str.contains("cc-by-nc-sa", regex=False), "cell"]),
+        )
+        grid = grid_attributes(combined, config, file_cells=True)
+        atomic_write_parquet(grid, view.path(target))
+    return full.cell.nunique()
+
+
 def name_units(frame: pd.DataFrame, units: pd.DataFrame, *, cell_id: bool = False) -> pd.DataFrame:
     result = frame.drop(columns=["cruise", "unit"]).copy()
     for column in ("cruise_id", "unit_id"):
@@ -290,17 +364,23 @@ def grid_attributes(frame: pd.DataFrame, config: dict, *, file_cells: bool) -> p
 
 
 def write_grids(cells: pd.DataFrame, units: pd.DataFrame, cruise_names: pd.Index, output: Path, config: dict,
-                *, file_cells: bool) -> tuple[int, int]:
+                *, file_cells: bool, source_views: bool = False) -> tuple[int, int]:
     retained = cells[["unit", "cruise", "cell", "depth_m", "n_points"]].copy()
     for column in DATUM_FIELDS:
         retained[column] = units[column].to_numpy()[retained.unit]
     retained[MBLIST_CRASH_FLAG] = (
         units[MBLIST_CRASH_FLAG].to_numpy()[retained.unit] if MBLIST_CRASH_FLAG in units else False
     )
-    cruise = grid_statistics(retained, ["cruise", "cell"], file_cells=file_cells)
+    if source_views and "group_id" in units:
+        retained["survey_group"] = units.group_id.to_numpy()[retained.unit]
+        retained["adopted"] = units.adopted.to_numpy()[retained.unit]
+    full = select_survey_versions(retained) if source_views else retained
+    cruise = grid_statistics(full, ["cruise", "cell"], file_cells=file_cells)
     for code, group in cruise.groupby("cruise", sort=False):
         grid = grid_attributes(group.drop(columns="cruise").reset_index(drop=True), config, file_cells=file_cells)
         atomic_write_parquet(grid.sort_values("cell_id"), output / "cells_1min" / f"{cruise_names[code]}.parquet")
+    if source_views:
+        return len(cruise), write_source_grids(retained, full, cruise, units, output, config)
     combined = grid_statistics(retained, ["cell"], file_cells=file_cells)
     if file_cells:
         cruise_median = cruise.groupby("cell", sort=False).median_depth_m.median()

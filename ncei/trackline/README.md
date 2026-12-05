@@ -51,7 +51,7 @@ write suffixed overlap outputs and still use the complete cross-branch table
 for the policy sidecar. Run `validation-cells` separately; it reads the
 published sidecar and merged branches. `global-grid` refuses an existing round.
 
-## Build the next global grid with swath multibeam
+## Build the r3 global grid with swath multibeam
 
 From a fixed-commit worktree, build a new strict multibeam table with
 `validation-cells --swath-qc-root <file-tvu-qc> --swath-cruises <pre-qc-cruises.parquet>
@@ -97,6 +97,77 @@ tidal datum or missing processing metadata. No tide or sound-speed adjustment is
 Both commands record the execution commit and SHA-256 of their inputs and
 outputs. Use product paths in the primary checkout or another durable data
 root, not paths stored only in a linked worktree.
+
+## Build r4 with separable swath sources
+
+Use the survey-group table from the same swath decode run. r4 file QC compares
+all decoded versions, with one reference vote per other survey. Each output
+view applies its archive and license filters to retained file cells before
+selecting one version per survey and cell. The adopted version takes priority;
+when its cell is unavailable, the first eligible cruise in sorted order supplies
+that survey's depth. QC keeps file-level `archive` and `license` in `unit_actions.parquet`.
+
+```bash
+python -m ncei.swath qc --round _r4 --unit file --rule tvu \
+  --input-root "$swath" --survey-groups "$groups" --data-root "$data" --qc-output-root "$qc"
+python -m ncei.trackline validation-cells --round _r4 \
+  --swath-qc-root "$qc" --data-root "$data" --strict-output-root "$strict"
+python -m ncei.trackline global-bias --round _r4 --data-root "$data" \
+  --strict-mb "$strict/strict_primary_multibeam_cells.parquet" --output-root "$sb"
+python -m ncei.trackline global-disposition --round _r4 --data-root "$data" --output-root "$sb"
+python -m ncei.trackline global-grid --round _r4 \
+  --strict-mb "$strict/strict_primary_multibeam_cells.parquet" \
+  --final-sb "$sb/file_cells_1min_final_r4" --output-root "$grid"
+```
+
+Use durable paths ending in `_r4` for `$strict`, `$sb` and `$grid`. `$data` is
+the checkout with frozen raw r3 SB cells, global crossover and navigation
+evidence, six-region QC and control inputs, and source-header corrections.
+`global-disposition` writes its final regional controls under `$sb`.
+
+The bias stage evaluates the additive disposition first. Arm B fits `SB = k × MB`
+using one vote per 1° block, and applies `SB / k` when a known conversion matches
+and residuals improve. The bias table, quality table and adjusted/final SB files
+carry `scale_factor` (the divisor `k`), `scale_action` and `scale_reason`.
+`correct_scale` replaces the additive correction. `reject_unmatched_scale` marks
+the entire track `reject` in the final cells. `A_reject` retains the earlier rejection;
+`keep_A` retains the additive disposition. The bias table also records the fitted
+ratio, support counts and gross-error fraction before the scale correction.
+
+The strict MB view applies JAMSTEC > eligible QC swath > validated legacy NCEI
+XYZ. The legacy XYZ grid is available wherever the higher-priority inputs leave
+a gap. `source_archives` and `source_licenses` are sorted, pipe-delimited contributor
+sets for the primary depth. `has_mgds` and `has_cc_by_nc_sa` describe that depth.
+`swath_source_archives` and `swath_source_licenses` also describe swath comparison
+values where JAMSTEC wins. The strict table supplies `mb_file_sigma_m` from the
+larger JAMSTEC/swath file-cell IQR divided by 1.349 for the SB scale screening.
+
+The QC and strict MB directories contain the full table and sibling tables with
+these suffixes. The global grid writes each filtered view under `_source_views/`
+using the same name without its leading underscore. Read the latitude partitions
+from the selected directory. Each view retains the same eligible final SB cells
+and falls back to their median where strict MB is absent. Product manifests record
+the execution commit and SHA-256 for the grid partitions and direct inputs.
+
+| View | Swath observations used |
+| --- | --- |
+| `_without_mgds` | Archives other than MGDS, including PANGAEA with no license in the file ledger |
+| `_without_cc_by_nc_sa` | All archives, excluding CC BY-NC-SA files |
+| `_without_mgds_or_cc_by_nc_sa` | Both exclusions |
+| `_open_swath` | Explicit public domain, CC0, CC BY or CC BY-SA |
+| `_open_swath_without_mgds` | The same open swath licenses outside MGDS |
+
+`open_swath` applies to the swath file ledger. JAMSTEC remains a separate input,
+with `source_licenses=unknown` when its validation table carries no license.
+The filtered views use the final SB cells supplied to `global-grid`. To compute
+SB with a filtered MB reference, pass that strict MB sibling to `global-bias`
+and use a separate SB processing root. Archive credit can be traced through
+`unit_actions.parquet` and the swath `files.parquet` ledger.
+
+`global-grid-audit --round _r4` accepts `--r3`, `--r4`, their `--r3-tracks` and
+`--r4-tracks` quality tables, `--strict`, `--swath-qc`, `--ocean-reference` and
+`--output`. It reports grid and disposition changes, scale actions and fallback
+counts for the filtered views.
 
 ## Reuse the calculation functions
 

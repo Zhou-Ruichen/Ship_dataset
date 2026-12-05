@@ -1,7 +1,9 @@
 import unittest
 
 import numpy as np
-import polars as pl
+import pytest
+
+pl = pytest.importorskip("polars")
 
 from ncei.trackline.sb_segment_qc import pdr_pairs, residual_segments, scale_decision
 

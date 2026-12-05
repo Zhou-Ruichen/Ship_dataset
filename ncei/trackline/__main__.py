@@ -23,6 +23,7 @@ COMMANDS = {
     "global-crossover": ("global_crossover", "Audit global singlebeam crossovers."),
     "global-disposition": ("global_disposition", "Build the global singlebeam disposition."),
     "global-grid": ("global_grid", "Build the merged global one-minute grid."),
+    "global-grid-audit": ("global_grid_audit", "Compare consecutive global ship grids."),
     "mgd77t-points": ("mgd77t_points", "Build source-preserving MGD77T point and cell tables."),
     "mgd77t-crossovers": ("mgd77t_crossover", "Compute source-indexed MGD77T crossovers."),
     "mgd77t-netcdf": ("mgd77t_netcdf", "Convert or verify complete MGD77T surveys."),

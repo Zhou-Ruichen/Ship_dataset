@@ -519,11 +519,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-label", choices=VALID_RUN_LABELS, default="sample")
     parser.add_argument("--confirm-full", action="store_true", help="Required when --run-label=full")
     parser.add_argument("--overwrite", action="store_true", help="Replace existing Step 07B outputs")
+    parser.add_argument("--round", choices=("_r3", "_r4"), default="_r3")
     parser.add_argument("--swath-qc-root", type=Path, help="Build a new strict MB product with the file QC grid.")
     parser.add_argument("--strict-output-root", type=Path, help="New strict MB product directory for --swath-qc-root.")
     parser.add_argument("--swath-cruises", type=Path, help="Pre-QC swath cruise ledger for source deduplication.")
     parser.add_argument("--data-root", type=Path, default=REPO_ROOT, help="Data checkout for the new strict MB product.")
     args = parser.parse_args(argv)
+    if args.round == "_r4":
+        if (not args.swath_qc_root or not args.strict_output_root or args.overwrite or args.swath_cruises
+                or not args.strict_output_root.resolve().name.endswith("_r4")):
+            parser.error("--round _r4 requires --swath-qc-root and a new --strict-output-root ending in _r4")
+        from .validation_swath import build_and_write
+
+        return build_and_write(args)
     if any((args.swath_qc_root, args.strict_output_root, args.swath_cruises)):
         if not all((args.swath_qc_root, args.strict_output_root, args.swath_cruises)) or args.overwrite:
             parser.error("provide --swath-qc-root, --strict-output-root and --swath-cruises together, without --overwrite")

@@ -17,6 +17,7 @@ from _common.overlap_residuals import nmad, safe_rmse
 
 from . import cross_track, qc_evidence, qc_products
 from .sources import ROOT
+from .source_layers import SOURCE_VIEWS
 
 DEFAULT_CONFIG = Path(__file__).with_name("config") / "cross_cruise_qc.json"
 
@@ -24,6 +25,7 @@ DEFAULT_CONFIG = Path(__file__).with_name("config") / "cross_cruise_qc.json"
 def add_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--input-root", type=Path, required=True, help="Swath run root with 1-arcmin cells.")
     command.add_argument("--qc-output-root", type=Path, required=True, help="New directory outside the input root.")
+    command.add_argument("--round", choices=("_r3", "_r4"), default="_r3")
     command.add_argument("--unit", choices=("file", "cruise"), default="file")
     command.add_argument("--rule", choices=("tvu", "jamstec"), required=True, help="Policy applied to the output cells.")
     command.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -123,6 +125,9 @@ def run(args: argparse.Namespace) -> int:
             raise ValueError("tvu.spread_difference_multiplier must be positive and finite")
 
     file_cells = args.unit == "file"
+    source_views = getattr(args, "round", "_r3") == "_r4"
+    if source_views and not file_cells:
+        raise ValueError("r4 archive and license views require --unit file")
     exclusion_paths = [path for path in (args.exclude_files, args.exclude_file_cells) if path is not None]
     if (exclusion_paths or args.exclude_cruise_files) and not file_cells:
         raise ValueError("File exclusions require --unit file")
@@ -139,6 +144,7 @@ def run(args: argparse.Namespace) -> int:
         survey_groups["group_code"] = pd.factorize(survey_groups.group_id)[0]
     cells, units, cruise_names = qc_products.read_swath(
         root, file_cells=file_cells, include_cell_iqr=use_cell_iqr, survey_groups=survey_groups,
+        include_alternates=source_views,
     )
     input_cruise_names = cruise_names
     if survey_groups is not None:
@@ -146,6 +152,8 @@ def run(args: argparse.Namespace) -> int:
         input_cruise_names = pd.Index([path.name for path in input_dir.iterdir() if path.is_dir()] if file_cells else
                                      [path.stem for path in input_dir.glob("*.parquet")])
         units["group_id"] = units.cruise_id.map(survey_groups.group_id)
+        if source_views:
+            units["adopted"] = units.cruise_id.map(survey_groups.adopted)
     n_input_before_navigation = len(cells)
     if exclusion_paths:
         cells, navigation = qc_products.apply_file_exclusions(
@@ -163,6 +171,10 @@ def run(args: argparse.Namespace) -> int:
         atomic_write_parquet(removed_cruise, output / "cruise_removed_cells.parquet")
         print(f"Cruise exclusions: excluded {n_cruise_removed:,} file-cell rows before comparisons", flush=True)
     units = qc_products.add_source_metadata(root, units, file_cells=file_cells)
+    if source_views:
+        units = qc_products.add_archive_metadata(root, units)
+        if survey_groups is None and units.archive.nunique() > 1:
+            raise ValueError("Multi-archive r4 QC requires --survey-groups")
     jamstec = qc_products.read_jamstec(reference_path)
     external_path = args.external_cruise_cells
     external_cruises = (qc_products.read_external_cruises(external_path, input_cruise_names, survey_groups)
@@ -228,7 +240,7 @@ def run(args: argparse.Namespace) -> int:
     del after, initial_overlap, removed
 
     n_cruise_cells, n_combined_cells = qc_products.write_grids(
-        retained, units, cruise_names, output, config, file_cells=file_cells,
+        retained, units, cruise_names, output, config, file_cells=file_cells, source_views=source_views,
     )
     direct_inputs = [config_path, reference_path, *exclusion_paths]
     if external_path is not None:
@@ -239,7 +251,12 @@ def run(args: argparse.Namespace) -> int:
         direct_inputs.append(cruise_exclusion)
     if group_path is not None:
         direct_inputs.append(group_path)
+    full_grid = output / "combined_cells_1min.parquet"
+    grids = [view.path(full_grid) for view in SOURCE_VIEWS] if source_views else [full_grid]
     write_product_manifest(output / "run_parameters.json", {
+        **({"round": "_r4", "source_views": [path.name for path in grids],
+            "survey_versions": "one per cell and survey after source filtering; prefer the adopted cruise"}
+           if source_views else {}),
         "input_root": str(root), "jamstec_reference": str(reference_path), "unit": args.unit,
         **({"external_cruise_cells": str(external_path.resolve())} if external_path is not None else {}),
         **({"survey_groups": str(group_path.resolve())} if group_path is not None else {}),
@@ -249,7 +266,7 @@ def run(args: argparse.Namespace) -> int:
         "code_commit": code_commit,
         "navigation_exclusion_inputs_sha256": {str(path.resolve()): sha256_file(path) for path in exclusion_paths},
         "input_sha256": sha256_files(direct_inputs),
-        "output_sha256": sha256_files([output / "combined_cells_1min.parquet"]),
+        "output_sha256": sha256_files(grids),
         "n_input_cells_before_navigation": n_input_before_navigation,
         "n_navigation_removed_cells": n_navigation_removed,
         "n_cruise_excluded_cells": n_cruise_removed,

@@ -9,6 +9,7 @@ regional_mrar and GEBCO are not read.
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,9 +23,10 @@ import pyarrow.dataset as ds
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 from _common.file_io import atomic_write_parquet
-from _common.io_manifest import git_revision, require_durable_paths, sha256_files, write_product_manifest
+from _common.io_manifest import git_revision, primary_checkout, require_durable_paths, sha256_files, write_product_manifest
 NCEI_ROOT = REPO_ROOT / "ncei"
 from _common.singlebeam_bias import bias_decision
+from . import scale_screening as scale
 MANIFEST_PATH = NCEI_ROOT / "manifests/trackline_source_manifest.parquet"
 SB_ROOT = NCEI_ROOT / "derived/singlebeam/file_cells_1min"
 MB_STRICT_PATH = NCEI_ROOT / "derived/validation_cells_1min/strict_primary_multibeam_cells.parquet"
@@ -58,8 +60,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="replace only this script's global outputs",
     )
     parser.add_argument("--skip-coverage", action="store_true", help="Write bias and adjusted cells without legacy coverage figures.")
-    parser.add_argument("--round", choices=("_r2", "_r3"), default="_r2")
+    parser.add_argument("--round", choices=("_r2", "_r3", "_r4"), default="_r2")
+    parser.add_argument("--data-root", type=Path, help="Checkout with frozen SB inputs for _r4.")
+    parser.add_argument("--strict-mb", type=Path, help="Strict MB parquet for _r4.")
+    parser.add_argument("--output-root", type=Path, help="New r4 processing root ending in _r4.")
     args = parser.parse_args(argv)
+    if args.round == "_r4":
+        if (not args.strict_mb or not args.output_root or not args.output_root.resolve().name.endswith("_r4")
+                or args.overwrite):
+            parser.error("--round _r4 requires --strict-mb and --output-root ending in _r4; disallows --overwrite")
+    elif any((args.data_root, args.strict_mb, args.output_root)):
+        parser.error("--data-root, --strict-mb and --output-root are for --round _r4")
     if args.round == "_r3" and (not args.skip_coverage or args.overwrite or
                                not all(path.resolve().name.endswith("_r3") for path in (BIAS_ROOT, ADJUSTED_ROOT))):
         parser.error("--round _r3 requires new round-suffixed output roots, --skip-coverage, and no --overwrite")
@@ -120,7 +131,7 @@ def estimate_biases(sb: pd.DataFrame, mb: pd.DataFrame, manifest: pd.DataFrame) 
             "applied": applied,
             "gate_reason": reason,
         })
-    estimates = pd.DataFrame(rows)
+    estimates = pd.DataFrame(rows, columns=["track_id", "source_type", *BIAS_COLUMNS[len(IDENTITY_COLUMNS):]])
     out = estimates.merge(
         manifest, on=["track_id", "source_type"], how="left", validate="one_to_one"
     )
@@ -130,11 +141,12 @@ def estimate_biases(sb: pd.DataFrame, mb: pd.DataFrame, manifest: pd.DataFrame) 
     return out[BIAS_COLUMNS].sort_values(["branch", "track_id"]).reset_index(drop=True)
 
 
-def write_adjusted_files(biases: pd.DataFrame) -> tuple[int, int]:
+def write_adjusted_files(biases: pd.DataFrame, *, sb_root: Path | None = None,
+                         adjusted_root: Path | None = None, r4: bool = False) -> tuple[int, int]:
     lookup = biases.set_index(["track_id", "source_type"])
     n_files = 0
     n_rows = 0
-    for input_path in sorted(SB_ROOT.glob("*.parquet")):
+    for input_path in sorted((sb_root or SB_ROOT).glob("*.parquet")):
         frame = pd.read_parquet(input_path)
         key = (str(frame["track_id"].iloc[0]), str(frame["source_type"].iloc[0]))
         if not (
@@ -147,13 +159,19 @@ def write_adjusted_files(biases: pd.DataFrame) -> tuple[int, int]:
             frame["track_bias_m"] = float(row["bias_m"])
             frame["bias_applied"] = bool(row["applied"])
             frame["bias_n_support"] = int(row["n_colocated_cells"])
-            if bool(row["applied"]):
+            if r4:
+                for name in scale.SCALE_COLUMNS:
+                    frame[name] = row[name]
+            if r4 and row.scale_action == "correct_scale":
+                frame["median_depth_m"] = frame["median_depth_m"] / row.scale_factor
+                frame["bias_applied"] = False
+            elif bool(row["applied"]):
                 frame["median_depth_m"] = frame["median_depth_m"] - float(row["bias_m"])
         else:
             frame["track_bias_m"] = np.nan
             frame["bias_applied"] = False
             frame["bias_n_support"] = 0
-        atomic_write_parquet(frame, ADJUSTED_ROOT / input_path.name)
+        atomic_write_parquet(frame, (adjusted_root or ADJUSTED_ROOT) / input_path.name)
         n_files += 1
         n_rows += len(frame)
     return n_files, n_rows
@@ -262,8 +280,57 @@ def write_manifest(biases: pd.DataFrame, n_files: int, n_rows: int, *, skip_cove
     write_product_manifest(PRODUCT_MANIFEST_PATH, payload)
 
 
+def build_r4(args: argparse.Namespace) -> int:
+    from .global_disposition import DispositionPaths, additive_quality
+
+    data_root = (args.data_root or primary_checkout(REPO_ROOT)).resolve()
+    output = args.output_root.resolve()
+    strict_mb = args.strict_mb.resolve()
+    paths = DispositionPaths.r4(data_root, output)
+    headers = (data_root / "ncei/derived/processing_revision_20261025/source_corrections"
+               / "trackline_source_corrections.parquet")
+    manifest_path = paths.bias.parent / "product_manifest.json"
+    if paths.bias.parent.exists() or paths.adjusted.exists():
+        raise FileExistsError(f"Global SB r4 bias outputs already exist under {output}")
+    raw_files = sorted(paths.raw.glob("*.parquet"))
+    inputs = [strict_mb, headers, *paths.additive_inputs(), *raw_files]
+    require_durable_paths(REPO_ROOT, [*inputs, paths.bias, paths.adjusted])
+
+    raw = scale.read_raw_cells(paths.raw, [*scale.CELL_COLUMNS, "n_unique_triples"])
+    if raw.duplicated([*scale.TRACK_KEYS, "cell_id"]).any() or raw.n_unique_triples.le(0).any():
+        raise ValueError("Invalid identity or sounding count in raw singlebeam cells")
+    mb = pd.read_parquet(strict_mb, columns=["cell_id", "lon_bin", "lat_bin", "representative_depth_m", "mb_file_sigma_m"])
+    manifest = pd.read_parquet(paths.manifest, columns=[*IDENTITY_COLUMNS, "instrument_class_pred"])
+    manifest = manifest.loc[manifest.instrument_class_pred.eq("singlebeam"), IDENTITY_COLUMNS]
+    additive = estimate_biases(raw, mb[["cell_id", "representative_depth_m"]], manifest)
+    quality = additive_quality(paths, raw=raw, bias=additive)[0]
+    decisions = scale.fit_scale_actions(scale.colocated_controls(raw, mb), quality, scale.read_velocities(headers))
+    biases = quality.reindex(columns=BIAS_COLUMNS).merge(decisions, on=scale.TRACK_KEYS, validate="one_to_one")
+    del raw, mb
+    atomic_write_parquet(biases, paths.bias)
+    n_files, n_rows = write_adjusted_files(biases, sb_root=paths.raw, adjusted_root=paths.adjusted, r4=True)
+    write_product_manifest(manifest_path, {
+        "name": "global_singlebeam_track_bias_and_adjusted_cells", "round": "_r4",
+        "created_at": datetime.now(timezone.utc).isoformat(), "code_commit": git_revision(REPO_ROOT),
+        "created_by": shlex.join([sys.executable, "-m", "ncei.trackline", "global-bias", "--round", "_r4",
+                                 "--data-root", str(data_root), "--strict-mb", str(strict_mb), "--output-root", str(output)]),
+        "source_paths": [str(path) for path in [strict_mb, headers, paths.raw, *paths.additive_inputs()]],
+        "output_paths": [str(paths.bias), str(paths.adjusted)],
+        "input_sha256": sha256_files(inputs),
+        "output_sha256": sha256_files([paths.bias, *paths.adjusted.glob("*.parquet")]),
+        "counts": {"bias_rows": len(biases), "adjusted_files": n_files, "adjusted_rows": n_rows},
+        "scale_actions": biases.scale_action.value_counts().to_dict(),
+        "scale_rule": "SB = k × MB, one vote per 1-degree block; apply SB / k for correct_scale",
+        "depth_unit": "m, positive down",
+    })
+    print(f"Wrote {len(biases)} r4 bias rows, {n_files} adjusted files / {n_rows} cells.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.round == "_r4":
+        return build_r4(args)
     if args.round == "_r3":
         require_durable_paths(REPO_ROOT, [MANIFEST_PATH, MB_STRICT_PATH, SB_ROOT, *SB_ROOT.glob("*.parquet"),
                                          BIAS_PATH, ADJUSTED_ROOT])

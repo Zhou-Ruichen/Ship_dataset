@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
+from _common.io_manifest import primary_checkout
 from ncei.swath import census, cli, decode, exclusions, pipeline, selection, sources
 
 FIXTURES = Path(__file__).parent / "fixtures/swath"
@@ -20,13 +21,17 @@ FIXTURES = Path(__file__).parent / "fixtures/swath"
 
 class SwathFormatDecodeTest(unittest.TestCase):
     def check_sample(self, fmt, counts, ping_count, start_us, depth_range):
-        if not (decode.ENVIRONMENT / "build/mbsystem/src/utilities/mblist").is_file():
+        environment = decode.ENVIRONMENT
+        mblist = "build/mbsystem/src/utilities/mblist"
+        if not (environment / mblist).is_file() and (decode.ROOT / ".git").exists():
+            environment = primary_checkout(decode.ROOT) / decode.ENVIRONMENT_RELATIVE
+        if not (environment / mblist).is_file():
             self.skipTest("requires the retained MB-System environment")
         path = FIXTURES / f"sample.mb{fmt}.gz"
         record = sources.Source("TEST", path, FIXTURES, Path("TEST") / path.name,
                                 0, str(fmt), fmt, "short source prefix", path.stat().st_size)
         with tempfile.TemporaryDirectory() as name:
-            frame = decode.decode(record, Path(name))
+            frame = decode.decode(record, Path(name), environment)
         self.assertTrue(record.supported)
         self.assertEqual(frame.native_quality_state.value_counts().to_dict(), counts)
         self.assertEqual(frame.attrs["n_source_pings"], ping_count)

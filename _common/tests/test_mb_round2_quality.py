@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 import gzip
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -304,11 +305,12 @@ class StreamingSwathTest(unittest.TestCase):
             header = bytearray(1024)
             header[0] = 123
             record.path.write_bytes(gzip.compress(header))
-            with self.assertRaises(FileNotFoundError):
-                decode.prepare_input(record, root)
+            environment = Path(shutil.which("gzip")).parent.parent
+            with self.assertRaisesRegex(FileNotFoundError, r"source\.prj"):
+                decode.prepare_input(record, root, environment)
             header[164] = 3
             record.path.write_bytes(gzip.compress(header))
-            self.assertEqual(decode.prepare_input(record, root).read_bytes(), header)
+            self.assertEqual(decode.prepare_input(record, root, environment).read_bytes(), header)
             self.assertFalse((root / "input.mb84.prj").exists())
 
 

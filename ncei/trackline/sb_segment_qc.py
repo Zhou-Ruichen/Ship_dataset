@@ -12,7 +12,6 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 from scipy.spatial import cKDTree
-from scipy.stats import binom
 
 from _common.cells import compute_bins, decode_cell_key, encode_cell_key
 from _common.file_disposition import apply_rules
@@ -20,6 +19,7 @@ from _common.singlebeam_bias import bias_decision, nmad
 from . import disposition, global_disposition
 from .crossover import GAP_BREAK_DEG, time_to_seconds
 from .file_cells import aggregate_points
+from .scale_screening import SCALE_FACTORS, gross, spatial_blocks
 
 DERIVED = Path("ncei/derived")
 SB = DERIVED / "singlebeam"
@@ -35,23 +35,13 @@ FULL = 5
 ARMS = {"grid": 3, "C_tight": 2, "C": 3, "C_loose": 4}
 SOUND_SPEEDS = (1463.0, 1500.0, 800.0 * 1.8288)
 PDR_STEPS = np.unique([speed * seconds / 2 for speed in SOUND_SPEEDS for seconds in (1, 2)])
-SCALE_FACTORS = (1.8288, 1500 / 800, 1463 / 800, 0.75, 2.0, 1 / 0.3048,
-                 1500 / 1463, 1500 / (800 * 1.8288))
 CELL_COLS = ["track_id", "source_type", "cell_id", "lon_bin", "lat_bin", "median_depth_m", "n_unique_triples"]
 POINT_COLS = ["point_index_in_track", "time", "lon", "lat", "depth_m_positive_down", "point_check_pass_basic"]
-
-
-def spatial_blocks(lon_bin, lat_bin):
-    return (lon_bin // 60).astype(np.int64) + 360 * (lat_bin // 60).astype(np.int64)
 
 
 def spatial_fold(block):
     # Block group 5 was reserved for exploratory head-track diagnosis.
     return ((block * 2654435761 ^ (block * 2246822519 >> 17)) % 6).astype(np.int8)
-
-
-def gross(depth):
-    return np.maximum(500.0, 0.2 * depth)
 
 
 def cell_key():
@@ -194,37 +184,10 @@ def replay_r3(cells, tracks, ends, events, fold):
 
 
 def scale_decision(group, fold, a_offset, velocity):
-    """Use block-balanced medians of ratios (L1 fit to relative residuals)."""
-    train = group.filter((pl.col("fold") != fold) & pl.col("mb").is_finite()
-                         & (pl.col("mb") >= 500) & (pl.col("mb_sigma") <= 150))
-    count = len(train)
-    ratios = (train.with_columns((pl.col("median_depth_m") / pl.col("mb")).alias("ratio"))
-              .group_by("block").agg(pl.col("ratio").median(), pl.len()).filter(pl.col("len") >= 3)["ratio"].to_numpy())
-    n_blocks = len(ratios)
-    if n_blocks < 6 or count < 20:
-        return "keep_A", 1.0, None, n_blocks, count, None
-    k = float(np.median(ratios))
-    edge = int(binom.ppf(0.025, n_blocks, 0.5))
-    lo, hi = np.sort(ratios)[[edge, n_blocks - 1 - edge]]
-    significant = (lo > 1.01 or hi < 0.99)
-    candidates = np.asarray(SCALE_FACTORS)
-    if 1400 <= velocity <= 1600:
-        candidates = np.append(candidates, velocity / 1500)
-    candidates = np.unique(np.r_[candidates, 1 / candidates])
-    candidates = candidates[abs(candidates - 1) >= 0.01]
-    match = float(candidates[np.argmin(abs(np.log(k / candidates)))])
-    tolerance = 0.006 if abs(match - 1) < 0.05 else 0.025
-    near = abs(k / match - 1) <= tolerance
-    consistent = np.mean(abs(ratios / match - 1) <= 2 * tolerance) >= 0.8
-    raw, mb = (train[name].to_numpy() for name in ("median_depth_m", "mb"))
-    a_err, b_err = abs(raw - a_offset - mb), abs(raw / match - mb)
-    frac = float(np.mean(a_err > gross(mb)))
-    if (significant and near and consistent and np.median(b_err) <= 0.8 * np.median(a_err)
-            and np.mean(b_err > gross(mb)) <= frac):
-        return "correct_scale", match, k, n_blocks, count, frac
-    if significant and not near and frac >= 0.5:
-        return "reject_unmatched_scale", 1.0, k, n_blocks, count, frac
-    return "keep_A", 1.0, k, n_blocks, count, frac
+    from .scale_screening import scale_decision as fit_scale
+
+    train = group.filter(pl.col("fold") != fold)
+    return fit_scale(train.select("mb", "mb_sigma", "median_depth_m", "block").to_pandas(), a_offset, velocity)
 
 
 def fit_actions(cells, tracks, ends, events):

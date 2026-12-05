@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import shlex
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -46,6 +46,7 @@ CONTROL_COLUMNS = ["cell_id", "lon_center", "lat_center", "control_depth_m", "co
 
 from . import disposition as SCRIPT28
 from . import track_bias as SCRIPT23
+from .scale_screening import SCALE_COLUMNS, TRACK_KEYS
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class DispositionPaths:
     nested_config: Path
     quality: Path
     report: Path
+    control_output: Path | None = None
 
     @classmethod
     def under(cls, root: Path, *, r3: bool) -> DispositionPaths:
@@ -82,6 +84,21 @@ class DispositionPaths:
              else ncei / "docs/step10_global_sb_final_product_report.md"),
         )
 
+    @classmethod
+    def r4(cls, data_root: Path, output_root: Path) -> DispositionPaths:
+        previous = cls.under(data_root, r3=True)
+        quality = output_root / "sb_track_quality_global_r4"
+        return replace(
+            previous, bias=output_root / "sb_track_bias_global_r4/track_bias_summary.parquet",
+            adjusted=output_root / "file_cells_1min_adjusted_r4", quality=quality,
+            report=quality / "reports/step10_global_sb_final_product_report_r4.md",
+            control_output=output_root / "sb_track_bias_1min_r4",
+        )
+
+    def additive_inputs(self) -> list[Path]:
+        return [self.manifest, self.crossover / "crossovers.parquet", self.crossover / "nc_time_qc.parquet",
+                *(self.regional / f"track_quality_{tile}.parquet" for tile in TILES)]
+
     def source_paths(self) -> list[Path]:
         return [self.manifest, self.bias, self.crossover, self.adjusted, self.regional,
                 self.raw, self.controls, self.nested_config]
@@ -93,7 +110,7 @@ class DispositionPaths:
                 *(self.controls / f"controls_mb_only_{tile}.parquet" for tile in TILES)]
 
     def final_controls(self) -> list[Path]:
-        return [self.controls / f"controls_mb_sb_final_{tile}.parquet" for tile in TILES]
+        return [(self.control_output or self.controls) / f"controls_mb_sb_final_{tile}.parquet" for tile in TILES]
 
     def output_paths(self, final_root: Path) -> list[Path]:
         return [self.quality / "track_quality.parquet", final_root, *self.final_controls(), self.report,
@@ -120,20 +137,29 @@ def disposition_provenance(paths: DispositionPaths, final_root: Path, code_commi
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m ncei.trackline global-disposition", description=__doc__)
     parser.add_argument("--overwrite", action="store_true", help="replace only round-2 outputs")
-    parser.add_argument("--final-output-root", type=Path, help="New final SB directory ending in _r3.")
-    parser.add_argument("--data-root", type=Path, help="r3 data checkout; defaults to the primary Git checkout.")
+    parser.add_argument("--round", choices=("_r2", "_r3", "_r4"))
+    parser.add_argument("--output-root", type=Path, help="r4 processing root used by global-bias.")
+    parser.add_argument("--final-output-root", type=Path, help="New final SB directory ending in the round suffix.")
+    parser.add_argument("--data-root", type=Path, help="Data checkout for the frozen inputs; defaults to the primary Git checkout.")
     args = parser.parse_args(argv)
-    if args.final_output_root is not None and (args.overwrite or not args.final_output_root.name.endswith("_r3")):
-        parser.error("--final-output-root requires a new _r3 directory and disallows --overwrite")
+    args.round = args.round or ("_r3" if args.final_output_root else "_r2")
+    if args.round == "_r4":
+        if args.output_root is None or not args.output_root.resolve().name.endswith("_r4") or args.overwrite:
+            parser.error("--round _r4 requires --output-root ending in _r4 and disallows --overwrite")
+        args.final_output_root = args.final_output_root or args.output_root / "file_cells_1min_final_r4"
+    elif args.output_root is not None or (args.round == "_r3") != (args.final_output_root is not None):
+        parser.error("--round _r3 requires --final-output-root; --output-root is for _r4")
+    if args.final_output_root is not None and (args.overwrite or not args.final_output_root.name.endswith(args.round)):
+        parser.error(f"--final-output-root requires a new {args.round} directory and disallows --overwrite")
     if args.data_root is not None and args.final_output_root is None:
         parser.error("--data-root requires --final-output-root")
     return args
 
 
-def load_track_universe(paths: DispositionPaths) -> tuple[pd.DataFrame, pd.DataFrame]:
-    cells = ds.dataset(paths.adjusted, format="parquet").to_table(
-        columns=["track_id", "source_type"]
-    ).to_pandas().drop_duplicates()
+def load_track_universe(paths: DispositionPaths, raw: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    identities = (ds.dataset(paths.adjusted, format="parquet").to_table(columns=TRACK_KEYS).to_pandas()
+                  if raw is None else raw[TRACK_KEYS])
+    cells = identities.drop_duplicates().copy()
     if cells["track_id"].duplicated().any():
         raise AssertionError("adjusted product must have one source identity per track")
     cells["track_id"] = cells["track_id"].astype(str)
@@ -149,15 +175,14 @@ def load_track_universe(paths: DispositionPaths) -> tuple[pd.DataFrame, pd.DataF
     universe = pd.concat([selected, missing], ignore_index=True)
     if universe["track_id"].duplicated().any() or len(universe) != manifest["track_id"].nunique():
         raise AssertionError("global quality universe does not reconcile with manifest tracks")
-    cell_counts = ds.dataset(paths.adjusted, format="parquet").to_table(
-        columns=["track_id"]
-    ).to_pandas()["track_id"].astype(str).value_counts()
+    cell_counts = identities["track_id"].astype(str).value_counts()
     universe["n_cells"] = universe["track_id"].map(cell_counts).fillna(0).astype(np.int64)
     return universe, cells
 
 
 def event_evidence(
-    events: pd.DataFrame, applied_bias: dict[str, float], selected_branch: dict[str, str]
+    events: pd.DataFrame, applied_bias: dict[str, float], selected_branch: dict[str, str],
+    *, scale_by_track: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     first_branch = events["source_type_pair"].map({
         "nc_x_nc": "nc", "nc_x_xyz": "nc", "xyz_x_xyz": "xyz",
@@ -186,17 +211,22 @@ def event_evidence(
     first_bias = events["track_id_first"].map(applied_bias).fillna(0.0).to_numpy(dtype=float)
     second_bias = events["track_id_second"].map(applied_bias).fillna(0.0).to_numpy(dtype=float)
     diff = events["diff_m"].to_numpy(dtype=float)
+    correction = diff
+    if scale_by_track is not None:
+        first_scale = events.track_id_first.map(scale_by_track).fillna(1.0).to_numpy()
+        second_scale = events.track_id_second.map(scale_by_track).fillna(1.0).to_numpy()
+        correction = events.depth_second_m.to_numpy() / second_scale - events.depth_first_m.to_numpy() / first_scale
     first = pd.DataFrame({
         "track_id": events["track_id_first"].astype(str), "raw": -diff,
-        "post": -diff - first_bias + second_bias,
+        "post": -correction - first_bias + second_bias,
         "threshold": events["event_threshold_m"], "basis": events["threshold_basis"],
-        "post_threshold_ratio": np.abs(-diff - first_bias + second_bias) / events["event_threshold_m"],
+        "post_threshold_ratio": np.abs(-correction - first_bias + second_bias) / events["event_threshold_m"],
     })
     second = pd.DataFrame({
         "track_id": events["track_id_second"].astype(str), "raw": diff,
-        "post": diff - second_bias + first_bias,
+        "post": correction - second_bias + first_bias,
         "threshold": events["event_threshold_m"], "basis": events["threshold_basis"],
-        "post_threshold_ratio": np.abs(diff - second_bias + first_bias) / events["event_threshold_m"],
+        "post_threshold_ratio": np.abs(correction - second_bias + first_bias) / events["event_threshold_m"],
     })
     tall = pd.concat([first, second], ignore_index=True)
     return tall.groupby("track_id", sort=True).agg(
@@ -220,8 +250,35 @@ def regional_hard_qc(root: Path) -> tuple[set[str], pd.DataFrame]:
 
 
 def build_quality(paths: DispositionPaths) -> tuple[pd.DataFrame, pd.DataFrame]:
-    universe, selected_cells = load_track_universe(paths)
-    bias = pd.read_parquet(paths.bias)
+    quality, reference, events, selected_branch = additive_quality(paths)
+    if paths.control_output is not None:
+        scales = pd.read_parquet(paths.bias, columns=[*TRACK_KEYS, *SCALE_COLUMNS])
+        quality = apply_scale_actions(quality, scales)
+        # Report crossover residuals for the final corrections. Arm A used additive residuals.
+        offsets = quality.loc[quality.disposition.eq("correct") & quality.applied].set_index("track_id").bias_m
+        factors = quality.loc[quality.scale_action.eq("correct_scale")].set_index("track_id").scale_factor
+        final_evidence = event_evidence(events, offsets.to_dict(), selected_branch, scale_by_track=factors.to_dict())
+        final_columns = ["crossover_post_median_abs_diff_m", "crossover_post_threshold_ratio_median"]
+        quality[final_columns] = final_evidence.set_index("track_id").reindex(quality.track_id)[final_columns].to_numpy()
+    return quality, reference
+
+
+def apply_scale_actions(quality: pd.DataFrame, scales: pd.DataFrame) -> pd.DataFrame:
+    quality = quality.merge(scales, on=TRACK_KEYS, validate="one_to_one", how="left")
+    if quality.scale_action.isna().any():
+        raise ValueError("Missing r4 scale decision for a singlebeam track")
+    overrides = {"correct_scale": "correct", "reject_unmatched_scale": "reject"}
+    disposition = quality.scale_action.map(overrides)
+    quality["reason"] = quality.scale_reason.where(disposition.notna(), quality.reason)
+    quality["disposition"] = disposition.fillna(quality.disposition)
+    quality.loc[quality.scale_action.eq("correct_scale"), "applied"] = False
+    return quality
+
+
+def additive_quality(paths: DispositionPaths, *, raw: pd.DataFrame | None = None,
+                     bias: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, str]]:
+    universe, selected_cells = load_track_universe(paths, raw)
+    bias = pd.read_parquet(paths.bias) if bias is None else bias.copy()
     bias["track_id"] = bias["track_id"].astype(str)
     applied_bias = dict(zip(bias.loc[bias["applied"], "track_id"], bias.loc[bias["applied"], "bias_m"].astype(float)))
     events = pd.read_parquet(paths.crossover / "crossovers.parquet")
@@ -244,7 +301,7 @@ def build_quality(paths: DispositionPaths) -> tuple[pd.DataFrame, pd.DataFrame]:
     )
     quality["branch"] = np.where(quality["source_type"].eq("ncei_nc"), "nc", "xyz")
     quality["n_colocated_cells"] = quality["n_colocated_cells"].fillna(0).astype(np.int64)
-    quality["applied"] = quality["applied"].fillna(False).astype(bool)
+    quality["applied"] = quality["applied"].eq(True)
     quality["gate_reason"] = quality["gate_reason"].fillna("no_strict_mb_colocation")
     quality["n_crossovers"] = quality["n_crossovers"].fillna(0).astype(np.int64)
     quality["n_tile_threshold_events"] = quality["n_tile_threshold_events"].fillna(0).astype(np.int64)
@@ -276,7 +333,7 @@ def build_quality(paths: DispositionPaths) -> tuple[pd.DataFrame, pd.DataFrame]:
         accepted = selected & quality.disposition.ne("reject")
         quality.loc[accepted, "disposition"] = disposition
         quality.loc[accepted, "reason"] = "six_region_named_disposition_retained"
-    return quality.sort_values(["branch", "track_id"]).reset_index(drop=True), reference
+    return quality.sort_values(["branch", "track_id"]).reset_index(drop=True), reference, events, selected_branch
 
 
 def write_final_files(quality: pd.DataFrame, adjusted_root: Path, final_root: Path) -> tuple[int, int, int]:
@@ -323,12 +380,12 @@ def build_controls(paths: DispositionPaths, final_root: Path, *, positive_only: 
         sb["control_source"] = "singlebeam_final"
         mb = pd.read_parquet(paths.controls / f"controls_mb_only_{tile}.parquet")[CONTROL_COLUMNS]
         controls = SCRIPT23.combine_controls(mb, sb[CONTROL_COLUMNS])
-        atomic_write_parquet(controls, paths.controls / f"controls_mb_sb_final_{tile}.parquet")
+        atomic_write_parquet(controls, (paths.control_output or paths.controls) / f"controls_mb_sb_final_{tile}.parquet")
         stats[tile] = {"mb_rows": len(mb), "sb_rows": len(sb), "total_rows": len(controls)}
     return stats
 
 
-def validate_regions(quality: pd.DataFrame, reference: pd.DataFrame) -> pd.DataFrame:
+def validate_regions(quality: pd.DataFrame, reference: pd.DataFrame, *, check_named: bool = True) -> pd.DataFrame:
     comparison = reference[[
         "region", "track_id", "disposition", "reason", "step23_bias_m",
         "step23_applied", "crossover_raw_median_abs_diff_m",
@@ -357,7 +414,7 @@ def validate_regions(quality: pd.DataFrame, reference: pd.DataFrame) -> pd.DataF
         ), on="track_id", how="left", validate="many_to_one"
     )
     comparison["matched"] = comparison["regional_disposition"].eq(comparison["global_disposition"])
-    for track_id, expected in VALIDATED_NAMED_DISPOSITIONS.items():
+    for track_id, expected in (VALIDATED_NAMED_DISPOSITIONS.items() if check_named else ()):
         actual = quality.loc[quality["track_id"].eq(track_id), ["disposition", "reason"]]
         if len(actual) != 1 or not (
             actual.disposition.iloc[0] == expected
@@ -387,9 +444,10 @@ def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict
     ]
     for name in ("correct", "keep_raw", "revert_to_raw", "reject", "flag_large_unapplied_bias"):
         lines.append(f"| `{name}` | {int(counts.get(name, 0)):,} |")
+    r4 = product_meta["round"] == "_r4"
     lines.extend([
         "", f"质量表共 {len(quality):,} 条航迹，与航迹清单中的单波束航迹 ID 数一致。",
-        "阈值按交叉点所在 10° 格计算：格内至少 100 个事件时使用该格全部交叉点的 NMAD；否则按 nc×nc、nc×xyz、xyz×xyz 分别使用 28.62、30.40、24.27 m。跨格航迹逐事件计算改正后绝对差与事件阈值之比；至少 10 个交叉点且该比值的中位数大于 1 时拒绝。表中的 `misfit_threshold_m` 是事件阈值中位数，供解释而不直接参与判定。",
+        ("常数偏差处置的" if r4 else "") + "阈值按交叉点所在 10° 格计算：格内至少 100 个事件时使用该格全部交叉点的 NMAD；否则按 nc×nc、nc×xyz、xyz×xyz 分别使用 28.62、30.40、24.27 m。跨格航迹逐事件计算改正后绝对差与事件阈值之比；至少 10 个交叉点且该比值的中位数大于 1 时拒绝。表中的 `misfit_threshold_m` 是事件阈值中位数，供解释而不直接参与判定。",
         "交叉点超限优先于未施加的大偏差标记；只有交叉点未超限的航迹可获 `flag_large_unapplied_bias`。",
         "", "## 六区验证", "",
         "odp130jr、elt18 和 elt19 未被拒绝时保留六区验证结论；六区既有 hard-QC 拒绝均保持 `reject`。",
@@ -409,19 +467,24 @@ def write_report(quality: pd.DataFrame, comparison: pd.DataFrame, controls: dict
     lines.extend([
         "", "## 下游使用", "",
         f"有严格多波束格子的地方使用严格多波束；其余位置读取 `{final_root}`，并过滤 `track_disposition != 'reject'`。"
-        + ("只使用有限正水深与合法分箱的格。" if product_meta["round"] == "_r3" else ""),
+        + ("只使用有限正水深与合法分箱的格。" if product_meta["round"] in {"_r3", "_r4"} else ""),
         "最终格子产品没有删除任何输入行。`correct` 保留偏差改正，`revert_to_raw` 恢复原始深度，其他处置保留进入本阶段时的适用值；被拒航迹仍在产品内，供审计和重新判断。",
     ])
+    if r4:
+        lines.extend(["", "比例筛选以常数偏差处置为参考。匹配换算比例的航迹施加比例改正；"
+                      "无法匹配且达到粗差率门槛的航迹标为拒收。航迹计数见 `product_manifest.json` 的 `scale_actions`。"])
     atomic_write_text("\n".join(lines) + "\n", report_path)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    r3 = args.final_output_root is not None
-    data_root = (args.data_root or primary_checkout(REPO_ROOT)).resolve() if r3 else REPO_ROOT
-    paths = DispositionPaths.under(data_root, r3=r3)
-    final_root = (args.final_output_root if r3 else data_root / "ncei/derived/singlebeam/file_cells_1min_final_r2").resolve()
-    round_name = "r3" if r3 else "r2"
+    versioned = args.round != "_r2"
+    r4 = args.round == "_r4"
+    data_root = (args.data_root or primary_checkout(REPO_ROOT)).resolve() if versioned else REPO_ROOT
+    paths = (DispositionPaths.r4(data_root, args.output_root.resolve()) if r4
+             else DispositionPaths.under(data_root, r3=versioned))
+    final_root = (args.final_output_root if versioned else data_root / "ncei/derived/singlebeam/file_cells_1min_final_r2").resolve()
+    round_name = args.round.removeprefix("_")
     quality_path = paths.quality / "track_quality.parquet"
     comparison_path = paths.quality / "six_region_validation.parquet"
     product_manifest_path = paths.quality / "product_manifest.json"
@@ -432,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
         and len(list(final_root.glob("*.parquet"))) == len(list(paths.adjusted.glob("*.parquet")))
         and all(path.exists() for path in expected_controls)
     )
-    if complete and not args.overwrite and not r3:
+    if complete and not args.overwrite and not versioned:
         print("Global SB final r2 outputs already exist; no files changed.")
         return 0
     if not args.overwrite and any(path.exists() for path in
@@ -445,14 +508,16 @@ def main(argv: list[str] | None = None) -> int:
     quality, reference = build_quality(paths)
     atomic_write_parquet(quality, quality_path)
     n_files, n_rows, n_reverted = write_final_files(quality, paths.adjusted, final_root)
-    controls = build_controls(paths, final_root, positive_only=r3)
-    comparison = validate_regions(quality, reference)
+    controls = build_controls(paths, final_root, positive_only=versioned)
+    comparison = validate_regions(quality, reference, check_named=False) if r4 else validate_regions(quality, reference)
     atomic_write_parquet(comparison, comparison_path)
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     command_args = (["--data-root", str(data_root), "--final-output-root", str(final_root)]
-                    if r3 else ["--overwrite"] if args.overwrite else [])
+                    if versioned else ["--overwrite"] if args.overwrite else [])
+    if r4:
+        command_args += ["--round", args.round, "--output-root", str(args.output_root.resolve())]
     manifest = {
-        "name": f"global_singlebeam_final_{round_name}", "round": "_r3" if r3 else "r2", "created_at": created_at,
+        "name": f"global_singlebeam_final_{round_name}", "round": args.round if versioned else "r2", "created_at": created_at,
         "created_by": shlex.join([sys.executable, "-m", "ncei.trackline", "global-disposition", *command_args]),
         "input_manifest_sha256": input_sha256[str(paths.manifest.resolve())],
         "counts": {"quality_tracks": len(quality), "final_files": n_files, "final_rows": n_rows, "reverted_rows": n_reverted, "dispositions": quality["disposition"].value_counts().to_dict()},
@@ -461,8 +526,11 @@ def main(argv: list[str] | None = None) -> int:
     }
     write_report(quality, comparison, controls, manifest, paths.report, final_root)
     manifest.update(disposition_provenance(paths, final_root, code_commit, input_sha256))
+    if r4:
+        manifest["scale_actions"] = quality.scale_action.value_counts().to_dict()
     write_product_manifest(product_manifest_path, manifest)
-    if r3:
+    if versioned:
         write_product_manifest(final_root / "product_manifest.json", manifest)
-    print(f"Wrote {len(quality)} quality rows, {n_files} final files / {n_rows} cells; named validation passed.")
+    validation = "six-region validation completed" if r4 else "named validation passed"
+    print(f"Wrote {len(quality)} quality rows, {n_files} final files / {n_rows} cells; {validation}.")
     return 0
