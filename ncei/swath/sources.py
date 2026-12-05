@@ -110,6 +110,7 @@ class Source:
     disposition: str | None = None
     disposition_reason: str | None = None
     format_override_reason: str | None = None
+    reviewed_esf: Path | None = None
 
     @property
     def supported(self) -> bool:

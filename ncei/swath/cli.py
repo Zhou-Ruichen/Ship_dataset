@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -25,7 +26,8 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--archive", nargs=3, action="append", metavar=("NAME", "LEDGER", "ROOT"),
                              help="Repeat for ncei, mgds or pangaea inputs. Without --archive, use the NCEI defaults.")
         for table in file_rules.TABLES:
-            command.add_argument("--" + table.replace("_", "-"), type=Path)
+            if table != "beam_edits" or name == "run":
+                command.add_argument("--" + table.replace("_", "-"), type=Path)
         command.add_argument("--output-root", type=Path)
         command.add_argument("--data-root", type=Path, default=sources.ROOT, help="Existing data checkout for MB-System and historical tables.")
         command.add_argument("--ledger", type=Path)
@@ -37,6 +39,8 @@ def parser() -> argparse.ArgumentParser:
             group = command.add_mutually_exclusive_group()
             group.add_argument("--cruises", nargs="+", help="Default: all cruises in the selected archives.")
         if name == "run":
+            command.add_argument("--processing-config", type=Path,
+                                 help="JSON profile for file rules, standard beam edits, ping exclusions and navigation.")
             group.add_argument("--rerun-cruises", nargs="+", metavar="ID_OR_FILE",
                                help="Replace only these cruises in an existing run. Accept IDs or one list file.")
             command.add_argument("--resume", action="store_true")
@@ -54,6 +58,10 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--no-archive-esf", action="store_true")
             command.add_argument("--max-navigation-speed-kmh", type=float, default=100,
                                  help="Reject ending ping above this adjacent-fix speed; 0 disables rejection.")
+            command.add_argument("--navigation-window-seconds", type=float, default=0,
+                                 help="Half-window for spherical navigation continuity; 0 preserves r3 selection.")
+            command.add_argument("--navigation-position-tolerance-km", type=float, default=100,
+                                 help="Position tolerance in addition to travel during the navigation half-window.")
             command.add_argument("--mbclean-arg", action="append", default=[],
                                  help="Pass a cleaning option with its value, e.g. --mbclean-arg=-B0/200. Repeat to enable mbclean.")
             command.add_argument("--no-file-cells", action="store_true")
@@ -97,10 +105,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run" and args.concurrent_cruises < 1:
         ap.error("--concurrent-cruises must be positive")
     if args.command == "run":
+        if args.processing_config is not None:
+            profile = file_rules.load_profile(args.processing_config.resolve())
+            for name, value in profile.items():
+                # Individual command-line options take precedence over profile values.
+                flag = "--" + name.replace("_", "-")
+                if not any(item == flag or item.startswith(flag + "=") for item in
+                           (argv if argv is not None else sys.argv[1:])):
+                    if name != "exclude_pings" or not args.no_exclusions:
+                        setattr(args, name, value)
         if not math.isfinite(args.max_navigation_speed_kmh) or args.max_navigation_speed_kmh < 0:
             ap.error("--max-navigation-speed-kmh requires a nonnegative finite value")
         if not math.isfinite(args.version_interval_margin_seconds) or not 0 <= args.version_interval_margin_seconds <= 86_400:
             ap.error("--version-interval-margin-seconds requires a value from 0 to 86400")
+        for name in ("navigation_window_seconds", "navigation_position_tolerance_km"):
+            if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
+                ap.error("--" + name.replace("_", "-") + " requires a nonnegative finite value")
         try:
             mbclean_options(tuple(args.mbclean_arg))
         except ValueError as error:
@@ -110,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
             max_navigation_speed_kmh=args.max_navigation_speed_kmh, mbclean_args=tuple(args.mbclean_arg),
             file_cells=not args.no_file_cells,
             version_interval_margin_seconds=args.version_interval_margin_seconds,
+            navigation_window_seconds=args.navigation_window_seconds,
+            navigation_position_tolerance_km=args.navigation_position_tolerance_km,
         )
     requested = [args.cruise] if args.command == "points" else args.cruises
     rerun = args.command == "run" and args.rerun_cruises is not None
@@ -156,15 +178,12 @@ def main(argv: list[str] | None = None) -> int:
     if not targets or not set(targets) <= inputs.keys():
         ap.error(f"cruises require successful download records and a configured archive: {sorted(set(targets) - inputs.keys())}")
     tables, rule_inputs = file_rules.load({table: path.resolve() for table in file_rules.TABLES
-                                          if (path := getattr(args, table)) is not None})
+                                          if (path := getattr(args, table, None)) is not None})
     inputs = {cruise: file_rules.apply(cruise_inputs, tables) for cruise, cruise_inputs in inputs.items()}
     if args.command == "points" and args.bbox:
         west, south, east, north = args.bbox
         if not (-180 <= west <= east <= 180 and -90 <= south <= north <= 90):
             ap.error("--bbox requires -180 <= WEST <= EAST <= 180 and -90 <= SOUTH <= NORTH <= 90")
-    if not requested and "RR0913" in targets:
-        targets.remove("RR0913")
-        targets.insert(0, "RR0913")
     if args.command == "census":
         rows = [row for cruise in targets for row in census.census_rows(cruise, inputs[cruise])]
         frame = pd.DataFrame(rows)

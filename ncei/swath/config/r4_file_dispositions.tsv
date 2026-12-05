@@ -12,3 +12,6 @@ RC04	52ca7203b3de6dd9	9	RC04/level_00/RC04_RAW_EM304/0009_20230513_222010.kmall.
 RC04	c7dbb41157517013	10	RC04/level_00/RC04_RAW_EM304/0010_20230513_225010.kmall.gz	33809709	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
 RC04	a6e839747e274b0b	11	RC04/level_00/RC04_RAW_EM304/0011_20230513_232010.kmall.gz	31849732	excluded_decode_consistency	ValueError: U0 beam keys do not match the ordered good U3 slots
 REM-02MV	b45a10fbf8b7ac77	0	REM-02MV/15020141.all	74010552	excluded_non_swath_product	swath_boxavg processed product with a misleading .all suffix
+CE05_04	1de98fd156debcf6	286	CE05_04/4530_20050910_162529_raw.mb56.gz	65549040	excluded_decode_consistency	ValueError: beam ping keys absent from navigation or out of source order
+EW0307	5b0b705376ed904d	2195	EW0307/00030913193010.mb183.gz	124054	excluded_cross_track_artifact	约0.95km水深中出现3.0至6.3km声束，中央束也受影响；整文件8格，无独占格
+EW0302	fe8f00d1f4561770	361	EW0302/00030519103010.mb183.gz	354804	excluded_cross_track_artifact	108个ping仅436束，约0.52km参照处混有约2.12km声束；整文件5格，无独占格

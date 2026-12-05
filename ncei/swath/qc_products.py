@@ -40,13 +40,17 @@ def read_jamstec(path: Path) -> pd.DataFrame:
     return pd.DataFrame({"cell": cell_keys(frame), "jamstec_reference_m": frame.ship_depth_m})
 
 
-def read_external_cruises(path: Path, cruise_names: pd.Index, survey_groups: pd.DataFrame | None = None
+def read_external_cruises(path: Path | list[Path], cruise_names: pd.Index, survey_groups: pd.DataFrame | None = None
                           ) -> pd.DataFrame:
-    with pq.ParquetFile(path) as parquet:
-        columns = ["cell", "cruise_id", "depth_m", "sigma_m"]
-        if CENTRAL_DEPTH in parquet.schema_arrow.names:
-            columns.append(CENTRAL_DEPTH)
-        frame = parquet.read(columns=columns).to_pandas()
+    paths = [path] if isinstance(path, Path) else path
+    parts = []
+    for source in paths:
+        with pq.ParquetFile(source) as parquet:
+            columns = ["cell", "cruise_id", "depth_m", "sigma_m"]
+            if CENTRAL_DEPTH in parquet.schema_arrow.names:
+                columns.append(CENTRAL_DEPTH)
+            parts.append(parquet.read(columns=columns).to_pandas())
+    frame = pd.concat(parts, ignore_index=True)
     lon, lat = decode_cell_key(frame.cell.to_numpy())
     if not ((lon >= 0) & (lon < 21600) & (lat >= 0) & (lat < 10800)).all():
         raise ValueError(f"Invalid external cell bins in {path}")

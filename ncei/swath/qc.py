@@ -38,8 +38,9 @@ def add_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--exclude-cruise-files", type=Path,
                          help="File mode: TSV listing every file of each excluded cruise, with a reason code.")
     command.add_argument("--survey-groups", type=Path, help="Use the adopted surveys and group IDs from survey-groups.")
-    command.add_argument("--external-cruise-cells", type=Path,
-                         help="Frozen other-cruise cells (cell, cruise_id, depth_m, sigma_m), used only as references.")
+    command.add_argument("--external-cruise-cells", type=Path, action="append",
+                         help="Repeat for normalized NCEI/JAMSTEC/MGDS/PANGAEA cruise cells "
+                              "(cell, cruise_id, depth_m, sigma_m), used only as references.")
 
 
 def evaluate_round(cells: pd.DataFrame, jamstec: pd.DataFrame, config: dict, *, file_cells: bool,
@@ -176,9 +177,9 @@ def run(args: argparse.Namespace) -> int:
         if survey_groups is None and units.archive.nunique() > 1:
             raise ValueError("Multi-archive r4 QC requires --survey-groups")
     jamstec = qc_products.read_jamstec(reference_path)
-    external_path = args.external_cruise_cells
-    external_cruises = (qc_products.read_external_cruises(external_path, input_cruise_names, survey_groups)
-                        if external_path is not None else None)
+    external_paths = args.external_cruise_cells or []
+    external_cruises = (qc_products.read_external_cruises(external_paths, input_cruise_names, survey_groups)
+                        if external_paths else None)
     if file_cells and set(cross_track.DEPTH_COLUMNS) <= set(cells):
         cross_track_evidence = qc_evidence.file_cross_track_diagnostics(cells, external_cruises)
         identity = [name for name in ("cruise_id", "unit_id", "group_id") if name in units]
@@ -243,8 +244,7 @@ def run(args: argparse.Namespace) -> int:
         retained, units, cruise_names, output, config, file_cells=file_cells, source_views=source_views,
     )
     direct_inputs = [config_path, reference_path, *exclusion_paths]
-    if external_path is not None:
-        direct_inputs.append(external_path)
+    direct_inputs.extend(external_paths)
     if (root / "files.parquet").is_file():
         direct_inputs.append(root / "files.parquet")
     if cruise_exclusion:
@@ -258,7 +258,8 @@ def run(args: argparse.Namespace) -> int:
             "survey_versions": "one per cell and survey after source filtering; prefer the adopted cruise"}
            if source_views else {}),
         "input_root": str(root), "jamstec_reference": str(reference_path), "unit": args.unit,
-        **({"external_cruise_cells": str(external_path.resolve())} if external_path is not None else {}),
+        **({"external_cruise_cells": (str(external_paths[0].resolve()) if len(external_paths) == 1
+                                     else [str(path.resolve()) for path in external_paths])} if external_paths else {}),
         **({"survey_groups": str(group_path.resolve())} if group_path is not None else {}),
         "policy": args.rule, "config_path": str(config_path),
         "config_sha256": hashlib.sha256(config_bytes).hexdigest(), "config": source_config,

@@ -178,7 +178,7 @@ The current selection requires `point_check_pass_basic`, native quality
 invalid in the HNRO07RR and HNRO05RR navigation reviews. Exact exclusion keys
 are `filekey`, `ping_navigation_record_index`, `epoch_us`, and
 `native_ping_counter`. Use `--exclude-pings TABLE.parquet` to provide a table
-with these four columns. `--no-exclusions` reproduces the numerical navigation
+with these four columns; TSV input uses the same keys. `--no-exclusions` reproduces the numerical navigation
 selection for comparison.
 
 Source navigation is read using `mblist -P1 -L0 -U3 -OMNXYzH` without `-MA`.
@@ -215,6 +215,25 @@ check uses source record order and does not bridge invalid or non-increasing
 navigation. An isolated displaced fix can reject both that fix and the
 return-to-track fix. The file manifest records the number of measured
 segments, rejected pings, speed P25/P50/P75/P95/P99, and maximum in km/h.
+
+The r4 processing profile also enables local navigation continuity. For each
+numerically valid fix, take the componentwise median of unit Cartesian
+positions within 120 seconds on either side, normalize it back to the
+sphere, and measure its great-circle distance from the fix. At least three
+valid fixes are required. Reject a distance above the configured 100 km
+position tolerance plus travel at `--max-navigation-speed-kmh` during the
+120-second half-window (103.333 km at the default speed). This bridges
+invalid fixes and removes short displaced clusters whose internal speeds
+are small. It assumes a local majority of valid positions. Cartesian
+positions handle the date line and high latitudes without latitude or
+format-specific branches.
+
+`--navigation-window-seconds 0` keeps r3 navigation selection; it is the
+default without a processing profile. `--max-navigation-speed-kmh 0`
+disables both navigation checks. The manifest keeps adjacent-speed
+statistics separate from `n_navigation_continuity_rejected_pings`;
+`n_invalid_navigation_pings_after_speed` counts the union of both checks
+and numerically invalid fixes.
 
 In the absence of an already applied edit version, apply an adjacent
 same-name `.esf` if the `.par` file enables it (`EDITSAVEMODE 1`). The
@@ -294,10 +313,45 @@ python -m ncei.swath run --cruises RC04 NBP1208 --workers 8 \
   --output-root /mnt/data3/ship_work/swath_multi_archive/r4_rules
 ```
 
-The initial r4 tables record the RC04 decode-consistency exclusions, the
-REM-02MV `swath_boxavg` exclusion, and the NBP1208 MB56 overrides. Each run
-records the rule paths and SHA-256 in `run_parameters.json`. Resume requires
-the original rule inputs. Start a new output root when changing a table.
+The r4 tables record 12 RC04 and one CE05_04 decode-consistency exclusions,
+the REM-02MV `swath_boxavg` exclusion, two reviewed cross-track file
+exclusions, and 122 NBP1208 MB56 overrides. Each run records the rule paths
+and SHA-256 in `run_parameters.json`. Resume requires the original rule
+inputs. Start a new output root when changing a table.
+
+Use the complete r4 profile from an isolated code worktree:
+
+```bash
+taskset -c 0-15 python -m ncei.swath run \
+  --data-root /mnt/data2/00-Data/ship \
+  --processing-config ncei/swath/config/r4_processing.json \
+  --cruises EW0301 EW0302 EW0307 EW0408 EW0409 --workers 8 \
+  --scratch-root /mnt/data3/ship_work/r4_config_qc_verify/_scratch \
+  --output-root /mnt/data3/ship_work/r4_swath
+```
+
+Profile paths resolve relative to the JSON file. Explicit command-line
+options override profile values; `--no-exclusions` also overrides its ping
+table. Without the profile, existing r3 flags and default selection remain
+available. The profile selects the file/format tables, the 26 exact ping
+exclusions (frozen 19 plus seven reviewed pings), the eight standard beam
+edits, and the local navigation parameters.
+
+`--beam-edits INDEX.tsv` can load the standard edits independently. Its
+columns are `cruise`, `filekey`, `par`, `esf`, `sha256`, and `reason`; the
+controlled r4 index adds byte and edit counts. PAR and ESF paths resolve
+relative to the index. The PAR must enable its named ESF with
+`EDITSAVEMODE 1`. The loader checks ESF SHA-256 before decoding. The eight
+ESF files total 1,611,568 bytes and remain ordinary MB-System binary edit
+files; each PAR is plain text. Reviewed edits apply after source-version
+selection and cleaning, including to adopted processed files, and are
+recorded in `reviewed_esf_path`. Archived sidecars retain their existing
+`--no-archive-esf` control; indexed reviewed edits are explicit processing
+inputs. The archive edit count columns include the indexed edits.
+
+Frozen review-source locations and the sensitivity beam layout live in
+`config/frozen_review_sources.json`. They retain the existing r3 output
+names and the 19-ping default.
 
 ## Products
 
@@ -386,7 +440,7 @@ use the recorded size and digest regardless of the time span.
 
 ## Cross-cruise quality control
 
-For an incremental run, `--external-cruise-cells` adds frozen reference rows
+For an incremental run, repeat `--external-cruise-cells` to add frozen reference rows
 without changing their actions or including them in the output grids. Supply
 one row per outside cruise and cell, with columns `cruise_id`, `cell` (the
 internal encoded cell key), `depth_m` (median file-cell depth), and `sigma_m`
@@ -395,6 +449,39 @@ cruises each receive one vote per cell. With `--survey-groups`, active and
 external cells use the adopted cruise for each group, and the whole target
 group is left out. Include the active and external cruise IDs in the group
 table.
+
+The normalized reference contract accepts JAMSTEC, MGDS, PANGAEA and
+NCEI together. Use unique, archive-qualified IDs such as `jamstec:survey`
+and `mgds:survey`. The loader assigns cruise codes across all reference
+tables together and rejects duplicate `(cell, cruise_id)` rows across
+tables. A file contributing several cells still supplies one vote per
+survey per cell. Different archive versions of one survey must share a
+survey group; only the adopted version supplies a reference.
+
+JAMSTEC cruise grids can be normalized by encoding their `lon_bin`,
+`lat_bin` with `_common.cells.encode_cell_key`, using positive-down depth
+as `depth_m`, and cell IQR / 1.349 as `sigma_m` (zero if unavailable).
+Preserve the cruise identity. If only a combined JAMSTEC grid is available,
+treat that grid as one reference group, never one group per file or grid
+cell. This normalized JAMSTEC reference participates directly in TVU
+alongside the other external surveys:
+
+```bash
+taskset -c 0-15 python -m ncei.swath qc \
+  --input-root /mnt/data3/ship_work/r4_swath \
+  --qc-output-root /mnt/data3/ship_work/r4_joint_tvu \
+  --data-root /mnt/data2/00-Data/ship --unit file --rule tvu \
+  --external-cruise-cells /mnt/data3/ship_work/references/jamstec.parquet \
+  --external-cruise-cells /mnt/data3/ship_work/references/mgds.parquet \
+  --external-cruise-cells /mnt/data3/ship_work/references/pangaea.parquet
+```
+
+The default requires two other independent survey groups. When a comparison
+deliberately uses only one independent reference, select
+`--min-other-groups 1`. A supplied JAMSTEC aggregate grid counts as one
+group. The separate JAMSTEC evidence columns keep their r3 review policy;
+only normalized references enter the joint TVU vote. TVU has no cruise-name
+or depth-ratio special cases.
 
 Run on a completed swath rebuild with file cells. Select the rule to apply;
 each run evaluates both rules on the same evidence at each round.

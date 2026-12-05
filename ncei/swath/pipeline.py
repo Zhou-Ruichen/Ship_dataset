@@ -22,10 +22,11 @@ import pandas as pd
 from _common.file_io import atomic_write_parquet, atomic_write_text
 from ncei.trackline.file_cells import AGGREGATION_VERSION
 
-from . import exclusions
+from . import exclusions, file_rules
 from .aggregation import aggregate_cruise, aggregate_file
 from .decode import ENVIRONMENT_RELATIVE, GzipCorruptionError, MblistCrashError, decode, partial_xtf_listing
-from .quality import SPEED_FIELDS, QualityOptions, apply_edits, archive_esf, clean_source, navigation_speed, read_esf
+from .quality import (SPEED_FIELDS, QualityOptions, apply_edits, archive_esf, clean_source,
+                      navigation_continuity, navigation_speed, read_esf)
 from .selection import BOUNDS, COUNTS, DEPTH_COUNTS, SELECTION_RULE, STAGE_COUNTS, depth_counts, depth_sign, grid_candidates
 from .source_summary import source_summary
 from .format_times import format_time_summary, ping_intervals
@@ -80,6 +81,7 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | MblistC
         "n_source_pings": 0, "n_invalid_navigation_pings": 0,
         "version_role": role, "n_version_replaced_pings": 0, "n_version_adopted_pings": 0, "n_duplicate_pings": 0,
         "archive_esf_path": None, "mbclean_applied": False,
+        "reviewed_esf_path": None, "n_navigation_continuity_rejected_pings": 0,
         "n_navigation_speed_rejected_pings": 0, "n_navigation_speed_pairs": 0, "n_invalid_navigation_pings_after_speed": 0,
         "n_cells": 0, "file_cells_path": None,
         "n_xtf_bathymetry_packets": None, "n_xtf_listed_navigation_pings": None,
@@ -115,6 +117,11 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | MblistC
                 row["n_version_adopted_pings"] = len(navigation) - row["n_version_replaced_pings"]
             speed_rejected, speed_stats = navigation_speed(navigation, options.max_navigation_speed_kmh)
             row.update(speed_stats)
+            continuity = navigation_continuity(navigation, options.max_navigation_speed_kmh,
+                                               options.navigation_window_seconds,
+                                               options.navigation_position_tolerance_km)
+            row["n_navigation_continuity_rejected_pings"] = int(continuity.sum())
+            speed_rejected |= continuity
             row["n_invalid_navigation_pings_after_speed"] = row["n_invalid_navigation_pings"] + int(speed_rejected.sum())
             rejected = beams.ping_navigation_record_index.isin(
                 navigation.ping_navigation_record_index.to_numpy()[speed_rejected]).to_numpy()
@@ -130,6 +137,13 @@ def process_file(job: tuple[Source, str | None, np.ndarray, Scan | str | MblistC
                     cleaned = clean_source(source, scratch, environment, options.mbclean_args, archived)
                     clean_good = apply_edits(beams, navigation, good, cleaned)
                     row["mbclean_applied"] = True
+                if source.reviewed_esf is not None:
+                    reviewed = read_esf(source.reviewed_esf)
+                    archive_good = apply_edits(beams, navigation,
+                                               good if archive_good is None else archive_good, reviewed)
+                    if clean_good is not None:
+                        clean_good = apply_edits(beams, navigation, clean_good, reviewed)
+                    row["reviewed_esf_path"] = str(source.reviewed_esf)
             triples, counts = grid_candidates(beams, invalid_pings.get(key, set()), replaced=replaced,
                                               archive_good=archive_good, clean_good=clean_good,
                                               speed_rejected=rejected, include_ping_time=options.file_cells and not partial_xtf)
@@ -370,6 +384,10 @@ def prepare_run(output: Path, roots: list[Path], resume: bool,
         if not exclusion_path.exists():
             exclusions.write_default(exclusion_path, data_root / "ncei/derived/processing_revision_20261025/swath")
     invalid_pings = exclusions.load(exclusion_path)
+    quality_parameters = {**asdict(options), "mbclean_args": list(options.mbclean_args)}
+    if not options.navigation_window_seconds:
+        for key in ("navigation_window_seconds", "navigation_position_tolerance_km"):
+            quality_parameters.pop(key)
     processing = {
         "raw_roots": [str(root) for root in roots],
         "data_root": str(data_root),
@@ -378,7 +396,7 @@ def prepare_run(output: Path, roots: list[Path], resume: bool,
         "selection_rule": SELECTION_RULE if exclusion_path else SELECTION_RULE.split(" & ~")[0],
         "exclusion_sha256": hashlib.sha256(exclusion_path.read_bytes()).hexdigest() if exclusion_path else None,
         "aggregation_version": AGGREGATION_VERSION,
-        "swath_quality": {**asdict(options), "mbclean_args": list(options.mbclean_args)},
+        "swath_quality": quality_parameters,
     }
     environment = environment or data_root / ENVIRONMENT_RELATIVE
     processing.update(mbsystem_version=environment.name, mbsystem_environment=str(environment))
@@ -387,7 +405,7 @@ def prepare_run(output: Path, roots: list[Path], resume: bool,
         saved = json.loads(parameters_path.read_text())
         if saved.get("pangaea_root") or any(
             saved.get(key, {} if key == "archive_inputs" else None) != processing.get(key)
-            for key in processing.keys() | {"file_dispositions", "format_overrides"}
+            for key in processing.keys() | set(file_rules.TABLES)
         ):
             raise ValueError("resume processing parameters differ from run_parameters.json")
     else:

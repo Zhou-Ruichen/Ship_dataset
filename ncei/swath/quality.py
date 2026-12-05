@@ -32,6 +32,8 @@ class QualityOptions:
     mbclean_args: tuple[str, ...] = ()
     file_cells: bool = True
     version_interval_margin_seconds: float = 1.0
+    navigation_window_seconds: float = 0.0
+    navigation_position_tolerance_km: float = 100.0
 
 
 @dataclass
@@ -189,3 +191,34 @@ def navigation_speed(navigation: pd.DataFrame, limit: float) -> tuple[np.ndarray
         "navigation_speed_max_kmh": float(measured.max()) if len(measured) else None,
         **dict(zip(SPEED_FIELDS, quantiles)),
     }
+
+
+def navigation_continuity(navigation: pd.DataFrame, limit: float, window_seconds: float,
+                          position_tolerance_km: float) -> np.ndarray:
+    """Reject fixes unreachable from the local majority trajectory on the sphere.
+
+    The centered time window bridges numerically invalid fixes and includes
+    repeated timestamps. Cartesian medians avoid longitude wrap and polar
+    singularities. The position tolerance preserves short-interval jitter;
+    the speed allowance preserves travel throughout the half-window.
+    """
+    rejected = np.zeros(len(navigation), dtype=bool)
+    if not window_seconds or not limit:
+        return rejected
+    indices = np.flatnonzero(navigation.valid_ping_navigation.to_numpy())
+    order = np.argsort(navigation.epoch_us.to_numpy()[indices], kind="stable")
+    indices = indices[order]
+    lon = np.deg2rad(navigation.ping_lon.to_numpy()[indices])
+    lat = np.deg2rad(navigation.ping_lat.to_numpy()[indices])
+    xyz = np.column_stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)))
+    times = pd.to_datetime(navigation.epoch_us.to_numpy()[indices], unit="us", utc=True)
+    reference = pd.DataFrame(xyz, index=times).rolling(
+        pd.Timedelta(seconds=2 * window_seconds), center=True, min_periods=3,
+    ).median().to_numpy()
+    norm = np.linalg.norm(reference, axis=1)
+    reference = np.divide(reference, norm[:, None], out=np.full_like(reference, np.nan),
+                          where=norm[:, None] > 0)
+    distance = 6371.0088 * np.arctan2(np.linalg.norm(np.cross(xyz, reference), axis=1),
+                                     np.einsum("ij,ij->i", xyz, reference))
+    rejected[indices] = distance > position_tolerance_km + limit * window_seconds / 3600
+    return rejected

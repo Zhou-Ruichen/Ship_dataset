@@ -1,0 +1,8 @@
+{
+  "file_dispositions": "r4_file_dispositions.tsv",
+  "format_overrides": "r4_format_overrides.tsv",
+  "beam_edits": "r4_beam_edits.tsv",
+  "exclude_pings": "r4_excluded_pings.tsv",
+  "navigation_window_seconds": 120,
+  "navigation_position_tolerance_km": 100
+}

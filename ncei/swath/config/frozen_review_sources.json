@@ -1,0 +1,11 @@
+{
+  "ping_reviews": [
+    "navigation_review/ping_navigation_review.parquet",
+    "navigation_review_hnro05rr/ping_navigation_review.parquet"
+  ],
+  "beam_sensitivity": {
+    "diagnosis": "_runs/20261021_hnro14rr_diagnosis/v2/affected_records_v1_union_v2.parquet",
+    "staging": "HNRO14RR/_staging",
+    "beams_per_ping": 151
+  }
+}
