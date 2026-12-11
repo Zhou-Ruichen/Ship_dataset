@@ -18,7 +18,11 @@
   "commit": null,
   "pr_url": null,
   "subtasks": [],
-  "children": [],
+  "children": [
+    "12-05-sb-segment-qc",
+    "12-05-swath-multi-archive-inputs",
+    "12-05-swath-outer-beam-bias"
+  ],
   "parent": null,
   "relatedFiles": [],
   "notes": "",

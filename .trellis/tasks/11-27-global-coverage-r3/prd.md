@@ -169,3 +169,74 @@ swath 预演质控（20261112，航次单元）保留 97.73% 航次格，质控�
 
 - 2026-12-05 07:32 CST D4：新批16/175航次终态（15 completed、NT05-04 failed）。NT05-04的363件MB84均缺原始.mb84.prj，按既定规则保留failed/0格，候选边际140格，checkpoint已归档；同因合计4航次、816件、923候选边际格，占折算模型0.0983%，未到9392格上报线。EX2406另有3件MB121 mblist_crash（exit -6 / corrupted size vs. prev_size），生产代码已保留精确键及错误，其他文件生成航次格；不改解码器。主解码及两个下载服务继续运行。
 - 2026-12-05 主代理定（据 A2 结果）：r4 不做全局截束或横向加权（55° 截束失 13.64% 样本合并格，保留格 P95 37.11→38.08 m）。MB183（38 航次，全部 Maurice Ewing 2001–2005）横向形变按航次和文件时段处理，方向不一（EW0310 外缘偏浅 2.54%，EW0409 偏深 1.20%），r4 先产生逐文件证据再定编辑；EW0301 文件 `8501ff1749e0908a`（r3 平坦格 |残差| P95 361.59 m）列为 r4 复核项。A1 追加：解码记录横向距离与几何角，文件格/航次格加外侧与中央声束统计列，qc 证据表加逐文件横向诊断（只记录，不改判定）。
+
+- 2026-12-05 10:00 CST D4：新批39/175航次终态（37 completed、2 failed）。新增NT05-14的1,178件MB84均缺原始.mb84.prj，按既定规则保留failed/0格，候选边际385格；原始checkpoint已归档至decode_terminal_checkpoints/3to6tb/NT05-14.json。同因累计5航次、1,994件、1,308候选边际格，占939,146格折算模型0.1393%，低于9,392格上报线。MGDS首轮完成107/168调查、159.637 GB，16调查15,219件仍为整包截断失败，统一重试未开始；PANGAEA三路30.021 GB，数据failed 0、429 0。解码继续，资源在限额内。
+
+- 2026-12-05 10:32 CST D4新增文件处置：KM0804 completed（4,954件、6,630航次格），其中两件MB56标为source_gzip_corrupt、0文件格：`99524c541be81276` / `em1002-085-205553-0001.mb56.gz`（2,074,720 B），`8cfaaf35639d77ca` / `em120-108-191333-0563.mb56.gz`（5,898,204 B）。固定环境gzip -dc均报not in gzip format；只读文件头核对分别以000002660249、0000028a0249开头，均不含gzip文件头。原始处理checkpoint已归档至decode_terminal_checkpoints/3to6tb/KM0804.json，含精确键、源路径、字节与完整traceback。这是本批新失败原因，按任务书保留状态及证据，原始数据保持不变，不自行改名或复解；最终报告须列出这两件及其处置。主批和其余联合处理继续。
+
+- 2026-12-05 14:04 CST D4处置：CE05_04原批failed，314件中313 ok、1件声束/导航ping键匹配失败（精确键1de98fd156debcf6，4530_20050910_162529_raw.mb56.gz，65,549,040 B；ValueError: beam ping keys absent from navigation or out of source order）。占文件数0.3185%、字节0.3866%（65,549,040 / 16,953,773,348 B），符合已授权少数文件解码一致性隔离口径。原checkpoint归档decode_terminal_checkpoints/3to6tb/CE05_04.json；prepare_isolated.py已核对313采用键及1隔离键并生成软链接输入，file_dispositions.tsv位于decode_file_isolations/3to6tb/CE05_04/。已启动ship-r3-6tb-decode-3to6tb-ce0504-20261204.service（PID224111，4 workers，CPUQuota400%，invocation ce42d15397b343d999765600daf11808），通过nsenter加入主批PID3734779的user/mount namespace，沿用同一48逻辑CPU集合和150 GiB scratch挂载，独立输出derived/swath_r3_6tb_20261204_isolated/CE05_04，日志decode_3to6tb_ce0504.log。下一心跳先核对恢复服务终态、313件状态、精确键/路径/字节、采用声束与航次格，再按既有combine_inputs.py纳入联合输入；不以原批failed覆盖恢复结果。
+- 同轮EX2402有3件MB121 mblist_crash（同样exit -6 / corrupted size vs. prev_size），其余文件正常生成14,739航次格，航次completed；沿用既有生产隔离状态并列入最终报告，不改解码器。3→6 TB原批当前92/175终态（89 completed、3 failed，含正在恢复的CE05_04）；MGDS首轮129/168调查、180.244 GB ok，统一重试未开始；PANGAEA三路36.866 GB，数据failed 0、429 0。
+
+- 2026-12-05 14:32 CST D4阶段核对：MGDS首轮已结束，130/168调查、26,411件、182,156,366,981 B ok，38调查/26,440件待统一重试；其中24,329件整包截断、2,111件本地代理连接被拒绝。14:26 CST的2085端口拒绝连接已恢复，ss确认127.0.0.1:2085监听，PANGAEA随后持续有成功文件。MGDS已进入统一重试：.parts中M116-1、OSO0910、RR1202、SO258-2的round2.tar.part均在写入（约400 MB/件），当前round=2台账0条只表示尚未发布重试终态，不能据此判定重试未开始。维持现有服务，仍失败时按任务书诊断并缩小请求批次，改前备份。主批98/175终态（95 completed、3 failed，含另行恢复中的CE05_04）；CE05_04恢复服务仍active/running，完成后核对313采用键及航次格。PANGAEA三路37.580 GB、数据failed 0、429 0。
+
+- 2026-12-05 15:01 CST D4恢复核对：CE05_04隔离后的313件全部ok、航次completed，生成1,910个航次格。314个原始精确键、相对路径、源路径、序号及字节与file_dispositions.tsv一致，采用313键、隔离键1de98fd156debcf6；原始身份完整保留。格键唯一、分箱合法、中位深度有限为正；文件/航次/格采用声束计数均293,550,824。生产提交仍d77a443，原失败checkpoint保留，证据ce0504_diagnosis/recovered_check.log。恢复unit inactive/success/0；combine_inputs.py既有文件隔离合并将在175航次终态后采用该恢复产品。主批103/175原始终态（100 completed、3 failed，CE05_04已另行恢复）。MGDS四个round2归档均持续写入至约2.5 GB，重试尚无终态，保持运行；PANGAEA三路38.288 GB、数据failed 0、429 0。
+
+- 2026-12-05 15:41 CST D4完成MGDS小包恢复：RR1202、M116-1、OSO0910、SO258-2在15:27 CST统一重试时再次报Response ended prematurely（HTTP 200），距离本轮请求开始约61 min，早于脚本7200 s读取超时。四个整包的XML字节分别27,077,023,275、11,253,783,836、30,314,564,521、19,294,865,322 B。已先备份fetch_mgds.before_small_batches_20261205_153304.py，再修改fetch_mgds.py：按原调查与文件顺序拆成源文件字节合计≤268,435,456 B（256 MiB）且≤128件的请求，大于256 MiB的单件独立请求；临时归档名含首个data_uid，避免同调查并发小包覆盖。原计划、输出路径、许可、大小/SHA-256台账及2 TB停止线沿用；失败记录增加实际tar字节和耗时。只重启本下载服务，PID328943，沿用最多4路并发，并限定同一48逻辑CPU集合。
+- 小包首两次请求已真实完成：SO258-2的4件/258,449,710 B与7件/245,954,163 B，对应tar为258,455,040 B/105.324032 s和245,962,240 B/108.612986 s，均HTTP200。新增11件合计504,403,873 B，逐件实际大小与XML一致，复算SHA-256与台账一致，证据/mnt/data3/ship_raw/mgds_20261205/small_batch_check_20261205.log。服务已进入4路小包下载；15:39 CST快照26,422件/182,660,770,854 B ok、130完整调查。原38调查中的未完成文件继续按原队列执行；新进程轮号重新从1计数，旧round=2失败记录保留。后续看当前在途归档与最新UID状态，继续按实际失败处理。
+
+- 2026-12-05 17:00 CST D4：3→6 TB原批127/175航次终态（124 completed、3 failed），较16:30新增10个完成航次，失败原因及精确文件处置未变，CE05_04已有独立恢复产品。MGDS小包恢复已完成SO258-2全部745件，完整调查增至131/168；累计27,476件、207,472,043,057 B ok，目前正在恢复RR1202，429为0。PANGAEA三路active/running，2,804件、41,130,738,457 B ok，数据URL失败0、429为0。主解码和接续服务保持运行；联合TVU仍等175航次全部终态。本轮monitor_snapshot.py已取解码及下载台账，磁盘目录统计仍在后台执行，完成后自动追加CONTINUE及下载记录。
+
+- 2026-12-05 17:31 CST D4新增缺投影终态：NT05-08的59/59件MB84均因缺原始.mb84.prj失败，航次failed、0格，候选边际6格。已核对归档decode_terminal_checkpoints/3to6tb/NT05-08.json中的59件格式、状态及FileNotFoundError，原始数据保持不变。同因累计6航次、2,053件、1,314候选边际格，占939,146格折算模型0.1399%，低于9,392格上报线，按既定规则保留终态。新批138/175终态（134 completed、4 failed，CE05_04已有独立恢复产品）；主解码及接续服务active/running。MGDS小包持续成功，27,696件、216,298,289,670 B ok，完整131/168调查，目前恢复RR1202；PANGAEA三路2,840件、41,811,696,413 B ok，数据URL失败0、429为0。上轮磁盘快照已完成，本轮本任务data5为14,373,605,376 B、scratch抽样峰值76,140,761,088 B，均在限额内。继续等待175航次终态后合并、复扫格式及联合TVU。
+
+- 2026-12-05 21:01 CST D4新增缺投影终态：NT05-05的217/217件MB84均因缺原始.mb84.prj失败，航次failed、0格，候选边际22格。已核对归档decode_terminal_checkpoints/3to6tb/NT05-05.json中的全部文件格式、状态及FileNotFoundError，原始数据保持不变。同因累计7航次、2,270件、1,336候选边际格，占939,146格折算模型0.1423%，低于9,392格上报线，按既定规则保留终态。新批170/175终态（165 completed、5 failed，CE05_04已有独立恢复产品），主解码及接续服务active/running；剩余5航次终态后继续合并443航次、复扫all格式及恢复、decoded-only测量、联合TVU。MGDS累计29,985件、279,939,090,664 B ok，完整134/168调查，目前恢复NBP2202；PANGAEA三路3,100件、46,706,131,765 B ok，数据URL失败0、429为0。本任务data5为23,523,254,272 B，scratch抽样峰值76,140,761,088 B，均在限额内。
+
+### D4 解码全部终态与联合 TVU 启动 2026-12-05 22:06 CST
+
+- 175航次原批全终态：170 completed、5 failed；72,958件中71,132 ok、1,818 failed、6 mblist_crash、2 source_gzip_corrupt。最后SKQ201923S completed，872件、7,105航次格。主批以exit1退出符合包含failed航次的返回口径，followup已完成该批核对并inactive/success/0，不重启解码。
+- combine_inputs.py已核对443航次、216,500件原始输入身份及字节，纳入RC04的300件恢复/12件隔离、CE05_04的313件恢复/1件隔离及NBP1208的122件显式MB56。联合输入保留436个completed、7个缺投影failed，4,727,710航次格。证据combine_443_d4.log、input_catalog.tsv及联合输入cruises/files.parquet。
+- 首次合并遇首批审计表exact_bytes重命名为已存在bytes形成重复列。核对15,217件的两列逐件相同、总194,923,302,546 B后，combine_inputs.py只选survey_id/path/exact_bytes再统一列名。备份combine_inputs.before_first34_bytes_20261205.py。修正后实际合并执行通过，路径/字节、各批形状及恢复精确键均由原有断言核对；decoded测量同时通过全部航次格唯一性、分箱与有限正深度检查。未运行软件测试套件。
+- 已复扫443航次及历史r3：新增175批1,788件后缀MB58中11件零ping，均无旧式D报文；新批旧式命中仍只有已恢复的NBP1208。历史NBP0301、TN228及REM-02MV处置沿用原记录，不修改历史产品。日志all_format_scan/final_443_scan.log、final_443_marginals.log。
+- decoded_coverage_measurements.json已完成：相对正式r3净增1,963,736海洋格（+1.2749518623点），海洋格并集4,096,560、地理格并集4,097,352。固定队列同基准：234航次实测1,271,239格（+0.8253495024点），折算模型939,146格（+0.6097386911点）；175航次实测186,562格（+0.1211250236点），折算模型129,515格（+0.0840876658点）。均为TVU前数据。
+- 已启动ship-r3-6tb-joint-qc-20261204.service，PID1258922，invocation 832865d1979f403b8cf9317ccdf857c4，active/running，CPUQuota4800%并限既有48逻辑CPU集合，固定树执行run_qc.sh；日志qc.log。当前准备历史冻结参照，随后最多20轮文件TVU。下一心跳先核对该服务和qc.log，须stop_reason=stable后才启动ship-r3-6tb-measurements-20261204.service执行run_measurements.sh；再核对专项、写报告及最终prd。不要重复启动联合QC。
+- MGDS已恢复NBP2202，完整135/168调查，30,717件/318,620,260,384 B ok，正在恢复RR2303。PANGAEA三路3,181件/48,192,190,355 B ok，数据URL失败0、429为0。两下载服务active/running，继续原看护；心跳保留至本任务完成。
+
+- 2026-12-05 22:31 CST D4联合TVU看护：历史冻结参照已完成，1,786航次、3,247,446个同格航次格的保留文件数与深度中位数全部核对一致。run_qc.sh已进入固定版本ncei.swath qc（--unit file --rule tvu --max-rounds 20），服务active/running，尚无最终run_parameters.json与stable终态；维持运行，不重复启动，不提前完整测量。证据qc.log及ship-r3-6tb-joint-qc-20261204.service，当前主处理PID1280338。MGDS累计31,361件、339,352,373,700 B ok，完整135/168调查、RR2303待恢复632件；PANGAEA三路3,221件、48,928,786,059 B ok，数据URL失败0、429为0。本任务data5为5,201,625,088 B，scratch抽样峰值76,140,761,088 B，资源在限额内，全部快照已更新。
+
+- 2026-12-05 23:02 CST D4联合TVU看护：199,799个有格文件、8,281,224个文件格进入比较，导航预排除0个文件格；第1轮新增排除349个文件，第2轮新增1个，仍active/running，最终run_parameters.json尚未发布，继续等待stable后启动完整测量。磁盘统计的既有*r3_6tb_20261204*匹配已包含联合输入与联合QC输出，本轮合计5,802,164,224 B，限额口径保持完整。MGDS已全量恢复RR2303，完整136/168调查、32,144件/360,473,720,276 B ok，正在恢复RR2308；PANGAEA三路3,263件/49,693,174,343 B ok，数据URL失败0、429为0。全部快照已更新，无新增失败处置。
+
+### D4 联合 TVU 稳定与完整测量启动 2026-12-05 23:33 CST
+
+- ship-r3-6tb-joint-qc-20261204.service已inactive/success/0；run_parameters.json明确stop_reason=stable、n_rounds=3。三轮新增整文件排除349、1、0，采用文件格8,188,620、航次格4,693,290、地理格4,079,006。生产提交仍d77a443；不重跑联合QC。
+- 已启动ship-r3-6tb-measurements-20261204.service，PID1341834，invocation b1e6a915106a4eda965bae6a294af2c9，active/running，CPUQuota4800%并限既有48核集合，从固定树执行run_measurements.sh，日志measurements.log。覆盖测量已生成coverage_measurements.json，文件格/航次格、JAMSTEC和导航专项仍由measure_diagnostics.py执行中。下一心跳先核对该服务终态及日志；成功后检查专项实际结果、有证据的新个案，再执行write_report.py并审阅报告，最后更新prd及删除心跳。
+- 覆盖测量：TVU前海洋净增1,963,736格（+1.2749518623点），TVU后1,962,506格（+1.2741532872点），减少1,230格。TVU海洋并集4,078,245格；同基准固定队列比较见coverage_measurements.json。
+- write_report.py已按实际处置补充CE05_04恢复说明、6个航次共29件MB121 mblist_crash与KM0804两件gzip封装不符的明细，纠正生产提交表述并移除旧模板测试流水说明。备份write_report.before_d4_20261205.py，diff已核对；报告生成器待本次完整诊断完成后真实执行及检查，不提前声明最终报告完成。
+- MGDS累计32,945件、382,396,135,199 B ok，完整136/168调查，目前恢复RR2308；PANGAEA三路3,306件、50,494,360,123 B ok，数据URL失败0、429为0。两下载服务active/running。本任务data5为6,436,986,880 B，scratch抽样峰值76,140,761,088 B，心跳保留。
+
+### D4 完成：NCEI 6 TB 后处理 2026-12-06 00:12 CST
+
+- 完成标准已达到：443航次、216,500件合并及all格式复扫完成；联合文件TVU在第3轮stable，整文件新增排除349/1/0；完整覆盖测量与文件格/航次格、JAMSTEC、导航专项均已完成。联合QC和measurements两个user unit均inactive/success/0。最终报告为/mnt/data2/00-Data/ship/.trellis/tasks/11-27-global-coverage-r3/ncei_6tb_processing.md，已完整审阅，正文数字与coverage_measurements.json、diagnostic_measurements.json和443航次终态逐项核对一致。
+- 相对正式r3的海洋净增：解码后1,963,736格（+1.2749518623点），联合TVU后1,962,506格（+1.2741532872点），减少1,230格。同基准固定队列：234航次TVU后1,270,446格（+0.8248346487点），模型折算939,146格（+0.6097386911点）；175航次TVU后186,501格（+0.1210854195点），模型折算129,515格（+0.0840876658点）。海洋格分母154,024,325，定义沿用GEBCO_2024的16个15秒子格至少8格高程<0。
+- 最终436航次completed、7航次缺原始投影failed/0格；投影失败2,270件、候选边际1,336格，低于9,392格上报线。RC04和CE05_04合计隔离13个精确键后采用613件恢复产品，NBP1208的122件已显式MB56恢复。另保留6航次29件mblist_crash和KM0804两件gzip封装不符的0格终态。报告列出全部失败、隔离及恢复处置，精确原始身份和证据保留。
+- 专项实测：TVU保留527个航次格、1,273个文件格比JAMSTEC深>1,000 m，涉及的1,273个文件格均无至少两个其他NCEI航次参照。已按真实分歧补查，MV0909的深度比中位数1.989、Q25–Q75为1.907–2.008，列为约两倍水深的误底候选；MV1003中位数4.004、Q25–Q75为3.086–4.845，仅记录较宽的同格深度分歧。没有作单ping声束与双程走时的机制判定。
+- 导航专项补查保留5航次9文件、1,056文件格；NBP1408与SKQ201505S约1.00/1.93 h内存在49.57/55.50度的分离纬度组，作为航位与时标不连续复核证据。9文件采用格中有450个不在正式r3的海洋格，按最大相邻纬度间隔分组后较小组为13格；未扣其他新增文件。沿用本次既定处置，未扩大导航排除。科学路线与后续处理决定留给瑞宸。
+- 补查入口为固定树执行python "$work/retained_outlier_followup.py"；数据和证据为retained_outlier_followup.log/json、navigation_retained_span_followup.tsv、jamstec_retained_deep_followup.tsv及jamstec_mechanism.md。write_report.py已实际执行，报告两阶段覆盖、模型比较、终态和全部异常名称与源表一致，Markdown代码块成对。科学核对已包括合法分箱、唯一格、有限正深度、文件格与航次格一致及整文件移除计数；没有新增软件测试套件。生产提交保持d77a443，W内脚本及备份保留用于重跑报告数字。
+- 最终资源快照：本任务data5为6,451,159,040 B；scratch抽样峰值76,140,761,088 B（70.91 GiB），CPU限48逻辑核，均在限额内。
+- 下载看护截至本次：MGDS的RR2308已恢复，完整137/168调查、33,496件/407,815,453,792 B ok，19,355件历史失败仍按小包队列恢复，当前MGL2406。PANGAEA三路3,358件/51,572,739,961 B ok，数据URL失败0、429为0。两下载unit继续active/running；脚本原大小/SHA-256台账、统一重试及data3的2 TB/3 TB停止线沿用。各自记录已写最新快照；NCEI后处理完成后按任务书删除D4半小时心跳，下载unit继续后台执行。
+
+- 2026-12-06 00:13 CST：Paseo delete_heartbeat("7843dcd0")返回success=true，D4半小时心跳已删除；NCEI交付完成，MGDS/PANGAEA下载unit继续运行。
+
+- 2026-12-07 01:40 CST 交叉决策（Opus 5.5 / GPT-6.2-Astra / Gemini-4-Argon，结论 `/mnt/data3/ship_work/r4_cross_decision_20261207/decision.md`）：R2 的 `pooled_jamstec20_500` 实为外加的 JAMSTEC 单源硬剔除，不是 `jamstec.min_overlap` 配置改动；生产 `tvu.min_overlap` 本为 20。反例 `SKQ201819S/007fa0cf088e117b`（LOO 55 格 −1.18 m，JAMSTEC +563 m）。定：r4 不用单源硬剔除，JAMSTEC/MGDS/PANGAEA 作独立组入 LOO 池，冻结参数不变，全量池按预注册判定（留一档案仲裁、低中位比例、独占格损失）验收；167 个焦点文件按机制写入声明式处置表（整文件/声束编辑/ping/格级），在建参照池前生效，派 `1f151193`（codex gpt-6.2-sol，分支 `r4-deep-artifact-dispositions`）；交接代理 `8ca858c6` 第 4 步已改为等处置完成后按新判定执行。未复核 29 航次作留出异常集。
+
+- 2026-12-07 `1f151193` 完成 167 个焦点文件的声明式处置（分支 `r4-deep-artifact-dispositions`，`d970583` 配置、`2c3268b` 记录，未合入 main）：整文件 72、声束编辑 19（中央束参照 JAMSTEC 13、GEBCO_2024 6）、ping 排除 18（66 个精确 ping）、交 final_cells 40、inconclusive 18。处置后与 JAMSTEC 重叠的 1,642 个文件格中位深度比 1.0009，入表文件偏深 >1,000 m 的格 957→0；D4 口径损失独占海洋格 645（r3 外 147）；未处置的 4,087 文件、163,010 文件格逐值一致；Miniforge 单测 153 passed / 2 skipped。主代理核对：167 件去向唯一，原 26 个 ping 键保留，diff 只改 config 表、esf/par 和测试。产品 `/mnt/data3/ship_work/r4_deep_dispositions/swath/`，已通知 `8ca858c6` 用其替换 D4 中 7 航次后再跑全量池 TVU。合入 main 待 TVU 验收后一起决定。
+
+- 2026-12-07 03:30 CST 用户定：(1) 下载只走本机代理 2085 和 2091，2086–2090 的 VPS 按流量计费，不用于批量下载；FK210409 补下载已从 2089/2090 改回 2085/2091（`8ca858c6` 执行）。PANGAEA 慢速下载继续在后台跑（剩约 4.75 TB，按 24 h 约 57 GB 计约 83 天；data3 剩余 14 TB，够用）。(2) 不等长时间下载，r4 用当前冻结快照（MGDS 168 调查、PANGAEA 截点 `20261206T182711Z` 的 7 个 DOI），TVU 验收和独立评审后构建。(3) r5 的触发条件（满足任一）：SISMER 数据到手；PANGAEA 截点后新增 DOI 按实测系数估算的净增 ≥0.3 个百分点；PANGAEA 全部下完。不按固定日期出版本。
+
+- 2026-12-07 04:10 CST 第二轮交叉决策（Gemini-4-Argon 全盘审视 r4，agent 5a166cc1）经主代理核对，裁定写入 `/mnt/data3/ship_work/r4_cross_decision_20261207/decision.md` 第二轮：去掉 `plan.py` 的 GEBCO 门控（15 文件改用船测参照，无参照则整文件）；TVU 中 JAMSTEC sigma 改为与其他参照组同口径；58 个 final_cells/inconclusive 文件残留偏深格和 MB183 的 37 个未处置大偏差文件补处置；r4 报告给不含 JAMSTEC 的交叉指标；新增 r4 发布门槛与组装清单。待用户定：JAMSTEC（许可 unknown）是否进入公开发布视图。
+
+- 2026-12-07 用户定：JAMSTEC 数据均来自公开数据，可以发布，保留在 `_open_swath` 等开放视图中。产品里 JAMSTEC 的 `source_licenses` 现为 `unknown`，发布前按 JAMSTEC 公开数据的使用条款改写许可字段和署名。单波束比例因子标定用过含 CC BY-NC-SA 的严格 MB，默认在产品规范中声明，不单独重标。
+
+- 2026-12-07 `1f151193` 第二轮修订完成（分支 `r4-deep-artifact-dispositions`，`f581280`/`d4c2bfc`/`36fc301`，未合入 main）。GEBCO 退出判定。167 件：整文件 79、声束编辑 14、精确 ping 73（键 66→1,436）、按 RR1402 交叉测线保留 1，final_cells/inconclusive 清零。七航次与 JAMSTEC 同格深度比中位 0.9993，偏深 >1,000 m 文件格 245→2（均有交叉测线支持）；相对 D4 累计损失独占海洋格 737（r3 外 196）。MB183：37 件复核新增 34 组声束编辑，相关 >1,000 m 格 56→0，九航次相对 T2 损失 32 格（r3 外 13）。未处置文件逐值一致，单测 153 passed / 2 skipped。主代理已核对 plan.py 无 GEBCO 引用、去向唯一、diff 只动配置/esf/par/测试。输入清单 `/mnt/data3/ship_work/r4_deep_dispositions/second_round/revised_replay_inputs.json` 已交 `8ca858c6`。注意：两个解码提交不同，r4 最终构建按组装清单用同一提交重解码。MGDS 解码 108/168 调查完成（批次 9 于 05:55 CST 结束）。
+
+### r4 MGDS 全量输入、PANGAEA 截止快照与 TVU 复算 2026-12-07 07:18 UTC
+
+- [`12-07-r4-mgds-full-decode/result.md`](../12-07-r4-mgds-full-decode/result.md) 记录 168 个 MGDS 调查终态、52,788 件下载成功，以及 PANGAEA `20261206T182711Z` 截止快照的 7 个 DOI。归组采用后 MGDS 相对正式 r3 净增 961,887 格、相对 `r3 ∪ D4 ∪ PANGAEA` 净增 932,048 格。全参照池 B 相对 A 新增剔除 13 件。B 违反残差判据，C 满足全部三条预注册判据，提请评审改用 C。
